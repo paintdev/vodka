@@ -1,0 +1,177 @@
+name: Auto Release
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'apps/**'
+      - 'crates/**'
+      - 'launcher/**'
+      - '!launcher/**/*.md'
+      - 'shaders/**'
+      - '!shaders/**/*.md'
+      - 'third-party/**'
+      - 'linux/**'
+      - '!linux/**/*.md'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - 'scripts/build-release.ps1'
+      - 'scripts/vodka-setup.nsi'
+      - 'scripts/get-runtimes.ps1'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional explicit SemVer (e.g. 0.8.3). Leave empty to release current version if untagged or auto-bump patch.'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.actor != 'github-actions[bot]' && !contains(github.event.head_commit.message, '[skip release]'))
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Prepare release version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPLICIT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          .\scripts\ci\prepare-release-version.ps1 -ExplicitVersion "$env:EXPLICIT_VERSION"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install pnpm
+        run: npm install --global pnpm@11.21.0
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            launcher/src-tauri -> target/launcher
+
+      - name: Ensure NSIS is installed
+        run: |
+          $nsis = @(
+            (Get-Command makensis.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source),
+            "${env:ProgramFiles(x86)}\NSIS\makensis.exe",
+            "${env:ProgramFiles}\NSIS\makensis.exe"
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          if (-not $nsis) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install NSIS (exit $LASTEXITCODE)." }
+          }
+          $nsis = @(
+            (Get-Command makensis.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source),
+            "${env:ProgramFiles(x86)}\NSIS\makensis.exe",
+            "${env:ProgramFiles}\NSIS\makensis.exe"
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          if (-not $nsis) { throw 'NSIS makensis.exe not found after installation.' }
+          Write-Host "Using NSIS: $nsis"
+          "MAKENSIS=$nsis" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Pin Microsoft DXC 1.9.2602.17
+        run: |
+          $dxcVer = '1.9.2602.17'
+          $dxcDir = Join-Path $env:RUNNER_TEMP "dxc-$dxcVer"
+          New-Item -ItemType Directory -Path $dxcDir -Force | Out-Null
+          $nupkg = Join-Path $dxcDir "dxc-$dxcVer.nupkg"
+          Invoke-WebRequest -Uri "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.dxc/$dxcVer/microsoft.direct3d.dxc.$dxcVer.nupkg" -OutFile $nupkg
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [IO.Compression.ZipFile]::OpenRead($nupkg)
+          try {
+            foreach ($entry in $zip.Entries) {
+              if ($entry.FullName -match '^build/native/bin/x64/(dxc\.exe|dxcompiler\.dll|dxil\.dll)$') {
+                $dest = Join-Path $dxcDir ([IO.Path]::GetFileName($entry.FullName))
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dest, $true)
+              }
+            }
+          } finally {
+            $zip.Dispose()
+          }
+          $dxcExe = Join-Path $dxcDir 'dxc.exe'
+          if (-not (Test-Path -LiteralPath $dxcExe -PathType Leaf)) { throw "Pinned DXC missing at $dxcExe" }
+          & $dxcExe --version
+          "DXC=$dxcExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build Windows portable ZIP and NSIS setup installer
+        run: .\scripts\build-release.ps1
+
+      - name: Verify release artifacts
+        run: |
+          foreach ($artifact in @('dist\VODKA-Setup.exe', 'dist\vodka-win64.zip', 'dist\SHA256SUMS.txt')) {
+            if (-not (Test-Path -LiteralPath $artifact -PathType Leaf)) {
+              throw "Expected release artifact missing: $artifact"
+            }
+            $item = Get-Item -LiteralPath $artifact
+            Write-Host "$artifact : $($item.Length) bytes"
+          }
+          Get-Content -LiteralPath 'dist\SHA256SUMS.txt'
+
+      - name: Tag commit and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = $env:RELEASE_VERSION
+          $tag = $env:RELEASE_TAG
+          $commit = (& git rev-parse HEAD).Trim()
+
+          $changelog = Get-Content -Raw -LiteralPath 'CHANGELOG.md'
+          $escaped = [regex]::Escape($version)
+          $m = [regex]::Match($changelog, "(?ms)^## $escaped[^\r\n]*\r?\n(.*?)(?=^## \d|\z)")
+          $section = if ($m.Success) { $m.Groups[1].Value.Trim() } else { "VODKA REVIVED $tag" }
+          $sums = (Get-Content -Raw -LiteralPath 'dist\SHA256SUMS.txt').Trim()
+
+          $notes = @(
+            $section,
+            "",
+            "### Downloads",
+            "- **Installer:** ``VODKA-Setup.exe`` (installs into ``%LOCALAPPDATA%\VODKA`` so existing VODKA saves and settings stay intact)",
+            "- **Portable:** ``vodka-win64.zip``",
+            "",
+            "### SHA-256 Checksums",
+            '```text',
+            $sums,
+            '```'
+          ) -join "`n"
+
+          $notesPath = Join-Path $env:RUNNER_TEMP "release-notes-$tag.md"
+          [IO.File]::WriteAllText($notesPath, $notes, (New-Object Text.UTF8Encoding($false)))
+
+          $ErrorActionPreference = 'Continue'
+          & git tag -f $tag $commit
+          if ($LASTEXITCODE -ne 0) { throw "Failed to create tag $tag." }
+          & git push origin "refs/tags/$tag"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to push tag $tag." }
+
+          & gh release create $tag `
+            'dist\VODKA-Setup.exe' `
+            'dist\vodka-win64.zip' `
+            'dist\SHA256SUMS.txt' `
+            --title "VODKA REVIVED $tag" `
+            --notes-file $notesPath `
+            --target $commit
+          if ($LASTEXITCODE -ne 0) { throw "Failed to publish GitHub Release $tag." }

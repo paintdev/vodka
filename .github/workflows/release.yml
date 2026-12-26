@@ -69,9 +69,7 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            . -> target
-            launcher/src-tauri -> target/launcher
+          key: ${{ hashFiles('launcher/src-tauri/Cargo.lock') }}
 
       - name: Ensure NSIS is installed
         run: |
@@ -91,15 +89,17 @@ jobs:
           ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
           if (-not $nsis) { throw 'NSIS makensis.exe not found after installation.' }
           Write-Host "Using NSIS: $nsis"
-          "MAKENSIS=$nsis" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          [IO.File]::AppendAllLines($env:GITHUB_ENV, [string[]]@("MAKENSIS=$nsis"), (New-Object Text.UTF8Encoding($false)))
+          $global:LASTEXITCODE = 0
 
       - name: Pin Microsoft DXC 1.9.2602.17
         run: |
+          $ProgressPreference = 'SilentlyContinue'
           $dxcVer = '1.9.2602.17'
           $dxcDir = Join-Path $env:RUNNER_TEMP "dxc-$dxcVer"
           New-Item -ItemType Directory -Path $dxcDir -Force | Out-Null
           $nupkg = Join-Path $dxcDir "dxc-$dxcVer.nupkg"
-          Invoke-WebRequest -Uri "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.dxc/$dxcVer/microsoft.direct3d.dxc.$dxcVer.nupkg" -OutFile $nupkg
+          Invoke-WebRequest -UseBasicParsing -Uri "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.dxc/$dxcVer/microsoft.direct3d.dxc.$dxcVer.nupkg" -OutFile $nupkg
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $zip = [IO.Compression.ZipFile]::OpenRead($nupkg)
           try {
@@ -115,7 +115,8 @@ jobs:
           $dxcExe = Join-Path $dxcDir 'dxc.exe'
           if (-not (Test-Path -LiteralPath $dxcExe -PathType Leaf)) { throw "Pinned DXC missing at $dxcExe" }
           & $dxcExe --version
-          "DXC=$dxcExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          if ($LASTEXITCODE -ne 0) { throw "Pinned DXC failed version check (exit $LASTEXITCODE)." }
+          [IO.File]::AppendAllLines($env:GITHUB_ENV, [string[]]@("DXC=$dxcExe"), (New-Object Text.UTF8Encoding($false)))
 
       - name: Build Windows portable ZIP and NSIS setup installer
         run: .\scripts\build-release.ps1
@@ -137,6 +138,9 @@ jobs:
         run: |
           $version = $env:RELEASE_VERSION
           $tag = $env:RELEASE_TAG
+          if (-not $version -or -not $tag) {
+            throw "Missing RELEASE_VERSION ('$version') or RELEASE_TAG ('$tag') from prepare step."
+          }
           $commit = (& git rev-parse HEAD).Trim()
 
           $changelog = Get-Content -Raw -LiteralPath 'CHANGELOG.md'
@@ -172,6 +176,5 @@ jobs:
             'dist\vodka-win64.zip' `
             'dist\SHA256SUMS.txt' `
             --title "VODKA REVIVED $tag" `
-            --notes-file $notesPath `
-            --target $commit
+            --notes-file $notesPath
           if ($LASTEXITCODE -ne 0) { throw "Failed to publish GitHub Release $tag." }

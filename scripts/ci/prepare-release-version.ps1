@@ -87,8 +87,14 @@ function Test-TagOrReleaseExists([string]$Tag) {
     if (-not $DryRun -and $env:GH_TOKEN -and (Get-Command gh -ErrorAction SilentlyContinue)) {
         $prev = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
-        & gh release view $Tag *> $null
+        $global:LASTEXITCODE = 0
+        $ghArgs = @('release', 'view', $Tag)
+        if ($env:GITHUB_REPOSITORY) {
+            $ghArgs += @('--repo', $env:GITHUB_REPOSITORY)
+        }
+        & gh @ghArgs *> $null
         $exists = ($LASTEXITCODE -eq 0)
+        $global:LASTEXITCODE = 0
         $ErrorActionPreference = $prev
         if ($exists) { return $true }
     }
@@ -193,7 +199,7 @@ if ($needsBump) {
             $updatedChangelog = [regex]::Replace(
                 $changelogRaw,
                 '(?m)^(# Changelog\r?\n\r?\n)',
-                ('${1}' + $sectionText + $nl),
+                { param($m) $m.Value + $sectionText + $nl },
                 1
             )
             if ($updatedChangelog -ceq $changelogRaw) {
@@ -211,7 +217,13 @@ if ($needsBump) {
 }
 
 if ($env:GITHUB_ENV) {
-    "RELEASE_VERSION=$targetVersion" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-    "RELEASE_TAG=$targetTag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+    $utf8NoBom = New-Object Text.UTF8Encoding($false)
+    [IO.File]::AppendAllLines(
+        $env:GITHUB_ENV,
+        [string[]]@("RELEASE_VERSION=$targetVersion", "RELEASE_TAG=$targetTag"),
+        $utf8NoBom
+    )
 }
 Write-Host "Prepared release $targetTag."
+$global:LASTEXITCODE = 0
+exit 0

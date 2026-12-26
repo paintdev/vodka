@@ -151,7 +151,7 @@ export function setupOutcomeText(id: string, restore: boolean, result: SetupOutc
   }
 }
 
-/** Manual steps for rows VODKA does not change itself. */
+/** Manual steps for rows VODKA REVIVED does not change itself. */
 const guides: Record<string, { intro?: string, steps: string[] }> = {
   'pagefile-manual': {
     steps: [

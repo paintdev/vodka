@@ -120,6 +120,7 @@ fn describe(adapters: Vec<Adapter>, os: String) -> Hardware {
     Hardware {
         driver,
         driver_version,
+        memory_modules: crate::memory::detect().to_vec(),
         additional_adapters,
         arch: architecture(primary.as_ref().map(|card| card.gpu.as_str())),
         vendor_id: primary.as_ref().map(|card| card.vendor),

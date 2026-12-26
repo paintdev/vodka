@@ -15,7 +15,7 @@ fn rollback_version(tag: &str) -> Result<SemVer> {
     ensure!(
         version >= parse_semver(FIRST_PAIRED_BUILD).unwrap()
             && version < parse_semver(CURRENT_VERSION).context("Invalid launcher version")?,
-        "Choose an older VODKA REVIVED release from v{FIRST_PAIRED_BUILD} onward"
+        "Choose an older VODKA release from v{FIRST_PAIRED_BUILD} onward"
     );
     Ok(version)
 }
@@ -34,12 +34,12 @@ pub(super) fn response_text(response: reqwest::blocking::Response, limit: u64) -
 fn fetch<T: DeserializeOwned>(source: Source, suffix: &str) -> Result<T> {
     let client = http_client(Duration::from_secs(20))?;
     let mut request = client.get(format!("{}{suffix}", source.api()));
-    match source {
-        Source::GitHub => {
-            request = request
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2022-11-28");
-        }
+    if source == Source::GitHub {
+        request = request
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+    } else {
+        request = request.header("Accept", "application/json");
     }
     let name = source.name();
     let response = request
@@ -282,8 +282,7 @@ mod tests {
         assert!(info(source, fixture(source, tag), Some(tag)).is_ok());
         assert!(info(source, fixture(source, tag), Some("v0.5.1")).is_err());
         let mut bad = fixture(source, tag);
-        bad.assets[1].browser_download_url =
-            format!("https://github.com/other/vodka/releases/download/{tag}/{CHECKSUMS_NAME}");
+        bad.assets[1].browser_download_url = format!("https://example.invalid/{tag}/vodka-win64.zip");
         assert!(info(source, bad, Some(tag)).is_err());
         let mut dup = fixture(source, tag);
         dup.assets.push(fixture(source, tag).assets.remove(0));
@@ -327,16 +326,17 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Live read-only request to GitHub"]
-    fn official_history_tags_are_usable() {
-        let source = Source::GitHub;
-        let history = list(source).unwrap();
-        let first = history.first().expect("no eligible versions");
-        let tag = format!("v{}", first.latest_version);
-        let exact = release(source, Some(&tag)).unwrap();
-        assert_eq!(first.asset_url, exact.asset_url);
-        assert_eq!(first.checksums_url, exact.checksums_url);
-        assert_eq!(first.asset_size, exact.asset_size);
-        println!("{source:?}: {} releases through {tag}", history.len());
+    #[ignore = "Live read-only request to GitHub releases"]
+    fn official_history_and_mirror_tags_are_usable() {
+        for source in [Source::GitHub] {
+            let history = list(source).unwrap();
+            let first = history.first().expect("no eligible versions");
+            let tag = format!("v{}", first.latest_version);
+            let exact = release(source, Some(&tag)).unwrap();
+            assert_eq!(first.asset_url, exact.asset_url);
+            assert_eq!(first.checksums_url, exact.checksums_url);
+            assert_eq!(first.asset_size, exact.asset_size);
+            println!("{source:?}: {} releases through {tag}", history.len());
+        }
     }
 }

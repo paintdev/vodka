@@ -14,6 +14,7 @@ import {
   type Package,
   type PathCheckState,
   type Paths,
+  type PresetId,
   type RuntimeProgress,
   type SaveSource,
   type SettingsTab,
@@ -54,6 +55,8 @@ class LauncherState {
   updateInfo: UpdateInfo | undefined
   updateChecking = false
   updateInstalling = false
+  /** A VIrage benchmark owns the game until it finishes. */
+  benchmarkActive = false
   updateRevision = 0
   updateProgress: UpdateProgress | undefined
   dismissedVersion = ''
@@ -91,6 +94,7 @@ class LauncherState {
   settingsTab: SettingsTab = 'graphics'
   changedOnly = false
   paletteOpen = false
+  paletteBasePreset: PresetId | undefined
   tokensOpen = false
   colorSaveTimer: number | undefined
   bindingsState: Bindings | undefined

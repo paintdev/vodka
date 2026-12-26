@@ -266,6 +266,7 @@ mod tests {
             os: String::new(),
             driver: None,
             driver_version: None,
+            memory_modules: vec![],
             additional_adapters: vec![],
         }
     }

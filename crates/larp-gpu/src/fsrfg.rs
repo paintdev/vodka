@@ -72,6 +72,91 @@ struct CreateVersion {
     version: u32,
 }
 
+/// Parses `LARP_FSR_FG_VERSION` (`3.1`, `4.0`, `3.1.6`) against the offered
+/// frame generation providers (`VGLALALA/vodka-rdna`, GPL-3.0-or-later).
+fn pick_pinned_version(asked: Option<&str>, offered: &[(u64, String)]) -> Option<(u64, String)> {
+    let asked = asked.map(str::trim).unwrap_or_default();
+    if asked.is_empty() || asked.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    offered.iter().find(|(_, name)| name.contains(asked)).cloned()
+}
+
+/// Picks the newest offered `3.1.x` frame generation provider for automatic
+/// fallback when default context creation fails (e.g. runtime offers 4.0.1 vs
+/// header 4.0.2, issues #3180 / #2601).
+fn pick_fallback_31(offered: &[(u64, String)], skip_id: Option<u64>) -> Option<(u64, String)> {
+    let version_key = |name: &str| -> Vec<u32> {
+        name.trim()
+            .split('.')
+            .map(|part| part.trim().parse().unwrap_or(0))
+            .collect()
+    };
+    offered
+        .iter()
+        .filter(|(id, name)| Some(*id) != skip_id && name.trim().starts_with("3.1"))
+        .max_by(|(_, a), (_, b)| version_key(a).cmp(&version_key(b)))
+        .cloned()
+}
+
+/// The version id `LARP_FSR_FG_VERSION` asks for, if it matches one the card offers.
+fn pinned_version(offered: &[(u64, String)]) -> Option<(u64, String)> {
+    let asked = std::env::var("LARP_FSR_FG_VERSION").ok();
+    let trimmed = asked.as_deref().map(str::trim).unwrap_or_default();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    let found = pick_pinned_version(Some(trimmed), offered);
+    match &found {
+        Some((_, name)) => tracing::info!(
+            asked = trimmed,
+            version = %name,
+            "FSR frame generation: version pinned by LARP_FSR_FG_VERSION"
+        ),
+        None => tracing::warn!(
+            asked = trimmed,
+            offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
+            "FSR frame generation: LARP_FSR_FG_VERSION names no version the card offers; the newest is taken"
+        ),
+    }
+    found
+}
+
+/// Orchestrates pinned version -> default -> 3.1.x fallback (#3180 / #2601).
+fn create_with_fallbacks<T>(
+    pinned: Option<(u64, String)>,
+    offered: &[(u64, String)],
+    mut attempt: impl FnMut(Option<u64>) -> Result<T, u32>,
+) -> Result<T, u32> {
+    let pinned_id = pinned.as_ref().map(|(id, _)| *id);
+    let mut err = match attempt(pinned_id) {
+        Ok(ok) => return Ok(ok),
+        Err(code) => code,
+    };
+    if pinned_id.is_some() {
+        tracing::warn!(
+            result = err,
+            "FSR frame generation: the pinned version was refused; retrying with the runtime default"
+        );
+        match attempt(None) {
+            Ok(ok) => return Ok(ok),
+            Err(code) => err = code,
+        }
+    }
+    if let Some((id, name)) = pick_fallback_31(offered, pinned_id) {
+        tracing::warn!(
+            result = err,
+            fallback = %name,
+            "FSR frame generation: default context creation failed; falling back to offered FSR 3.1 provider"
+        );
+        match attempt(Some(id)) {
+            Ok(ok) => return Ok(ok),
+            Err(code) => err = code,
+        }
+    }
+    Err(err)
+}
+
 /// `ffxConfigureDescFrameGeneration`.
 #[repr(C)]
 struct Configure {
@@ -330,23 +415,49 @@ impl Context {
         if let Some(why) = unfit_context(size, render, ffx::surface_format(format)) {
             return Err(format!("the context is not asked for: {why}"));
         }
-        let mut backend = ffx::backend().ok_or("no host device")?;
-        let mut version =
-            CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header }, version: HEADERS_VERSION };
-        let mut desc = CreateDesc {
-            header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
-            flags,
-            display: size,
-            max_render: render,
-            format: ffx::surface_format(format),
+        let offered = ffx::versions(ffx::CREATE_FRAMEGENERATION);
+        let pinned = pinned_version(&offered);
+        let create = |pin: Option<u64>| -> Result<Result<ffx::Context, u32>, String> {
+            let mut backend = ffx::backend().ok_or("no host device")?;
+            let mut override_desc = ffx::OverrideVersion {
+                header: Header { kind: ffx::OVERRIDE_VERSION, next: &mut backend.header },
+                version_id: pin.unwrap_or(0),
+            };
+            let after: *mut Header = if pin.is_some() { &mut override_desc.header } else { &mut backend.header };
+            let mut version =
+                CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: after }, version: HEADERS_VERSION };
+            let mut desc = CreateDesc {
+                header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
+                flags,
+                display: size,
+                max_render: render,
+                format: ffx::surface_format(format),
+            };
+            let mut handle: ffx::Context = std::ptr::null_mut();
+            // SAFETY: a chain of descriptions that live until the call returns;
+            // no allocation callbacks.
+            let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+            if result == OK && !handle.is_null() {
+                Ok(Ok(handle))
+            } else {
+                Ok(Err(if result == OK { ffx::ERROR } else { result }))
+            }
         };
-        let mut handle: ffx::Context = std::ptr::null_mut();
-        // SAFETY: a chain of descriptions that live until the call returns;
-        // no allocation callbacks.
-        let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
-        if result != OK || handle.is_null() {
-            return Err(format!("the context could not be made (FidelityFX {result})"));
-        }
+        let mut host_err: Option<String> = None;
+        let mut handle = match create_with_fallbacks(pinned, &offered, |pin| match create(pin) {
+            Ok(res) => res,
+            Err(e) => {
+                host_err = Some(e);
+                Err(ffx::ERROR)
+            }
+        }) {
+            Ok(h) => h,
+            Err(result) => {
+                return Err(host_err.unwrap_or_else(|| {
+                    format!("the context could not be made (FidelityFX {result})")
+                }));
+            }
+        };
         let provider = ffx::provider(&mut handle).unwrap_or_else(|| "?".to_owned());
         let mut usage = MemoryUsage::default();
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
@@ -452,7 +563,58 @@ impl Context {
 
 #[cfg(test)]
 mod tests {
-    use super::{unfit_context, unfit_frame};
+    use super::{create_with_fallbacks, pick_fallback_31, pick_pinned_version, unfit_context, unfit_frame};
+
+    #[test]
+    fn pinned_version_and_31_fallback_select_expected_providers() {
+        let offered = vec![
+            (401, "4.0.1".to_owned()),
+            (315, "3.1.5".to_owned()),
+            (3110, "3.1.10".to_owned()),
+        ];
+        assert_eq!(pick_pinned_version(None, &offered), None);
+        assert_eq!(pick_pinned_version(Some(" default "), &offered), None);
+        assert_eq!(pick_pinned_version(Some("4.0"), &offered), Some((401, "4.0.1".to_owned())));
+        assert_eq!(pick_pinned_version(Some("3.1.5"), &offered), Some((315, "3.1.5".to_owned())));
+        assert_eq!(pick_pinned_version(Some("9.9"), &offered), None);
+        // Newest 3.1.x wins numerically (3.1.10 > 3.1.5).
+        assert_eq!(pick_fallback_31(&offered, None), Some((3110, "3.1.10".to_owned())));
+        assert_eq!(pick_fallback_31(&offered, Some(3110)), Some((315, "3.1.5".to_owned())));
+    }
+
+    #[test]
+    fn invalid_default_version_falls_back_to_offered_31_provider() {
+        let offered = vec![
+            (401, "4.0.1".to_owned()),
+            (316, "3.1.6".to_owned()),
+        ];
+        // Unpinned default fails (e.g. 4.0.1 vs header 4.0.2): falls back to 3.1.6.
+        let mut tried = Vec::new();
+        let chosen = create_with_fallbacks(None, &offered, |pin| {
+            tried.push(pin);
+            if pin == Some(316) { Ok(316) } else { Err(6) }
+        });
+        assert_eq!(chosen, Ok(316));
+        assert_eq!(tried, [None, Some(316)]);
+
+        // Pinned 4.0.1 fails -> tries default -> falls back to 3.1.6.
+        let mut tried = Vec::new();
+        let chosen = create_with_fallbacks(Some((401, "4.0.1".to_owned())), &offered, |pin| {
+            tried.push(pin);
+            if pin == Some(316) { Ok(316) } else { Err(6) }
+        });
+        assert_eq!(chosen, Ok(316));
+        assert_eq!(tried, [Some(401), None, Some(316)]);
+
+        // If 3.1.6 was already pinned and failed, don't retry 3.1.6 a second time.
+        let mut tried = Vec::new();
+        let failed = create_with_fallbacks(Some((316, "3.1.6".to_owned())), &offered, |pin| {
+            tried.push(pin);
+            Err::<u64, u32>(6)
+        });
+        assert_eq!(failed, Err(6));
+        assert_eq!(tried, [Some(316), None]);
+    }
 
     #[test]
     fn a_context_is_asked_only_for_sizes_and_a_format_it_can_take() {

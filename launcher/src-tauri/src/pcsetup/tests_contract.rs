@@ -76,6 +76,14 @@ fn unknown_or_satisfied_probes_do_not_offer_system_changes() {
     assert!(check_hags(&facts).is_none());
     assert!(check_preset(&facts, "series-s", "default").is_none());
     assert!(check_overlays(&[]).is_none());
+    assert!(check_memory_channels(&facts).is_none());
+    assert!(check_memory_channels(&Facts {
+        memory_layout: crate::memory::ChannelLayout::Multi {
+            modules: 2,
+            channels: 2,
+        },
+        ..Default::default()
+    }).is_none());
     for (check, expected) in [
         (nvprofile_check(Some(0)), Status::Ok),
         (nvprofile_check(Some(3)), Status::Info),
@@ -102,6 +110,53 @@ fn unknown_or_satisfied_probes_do_not_offer_system_changes() {
 }
 
 #[test]
+fn overlay_warning_follows_rtss_not_msi_afterburner() {
+    let procs = |names: &[&str]| names.iter().map(|&n| n.to_owned()).collect::<Vec<_>>();
+    // Afterburner kept for overclocking shows no overlay without RTSS (#3765).
+    assert!(check_overlays(&procs(&["msiafterburner.exe"])).is_none());
+    for names in [
+        &["rtss.exe"][..],
+        &["msiafterburner.exe", "rtss.exe"],
+        &["rtss.exe", "msiafterburner.exe"],
+    ] {
+        let check = check_overlays(&procs(names)).unwrap();
+        assert_eq!(
+            (check.id, check.status, check.detail.as_str()),
+            (
+                "overlays",
+                Status::Warn,
+                "RivaTuner Statistics Server running: its overlay can crash Frame Generation or cost frames. Close it if you have problems."
+            ),
+            "{names:?}"
+        );
+    }
+}
+
+#[test]
+fn single_channel_ram_surfaces_advisory_warning_never_blocking() {
+    let single = check_memory_channels(&Facts {
+        memory_layout: crate::memory::ChannelLayout::Single,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(single.id, "ramchannels");
+    assert_eq!(single.title, "Memory channels");
+    assert_eq!(single.status, Status::Warn);
+    assert_eq!((single.fix, single.admin, single.reboot), (None, false, false));
+    assert!(single.detail.contains("Single-channel RAM detected"));
+
+    let same = check_memory_channels(&Facts {
+        memory_layout: crate::memory::ChannelLayout::SameChannel('A'),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(same.id, "ramchannels");
+    assert_eq!(same.status, Status::Warn);
+    assert_eq!((same.fix, same.admin, same.reboot), (None, false, false));
+    assert!(same.detail.contains("on channel A"));
+}
+
+#[test]
 fn only_system_fix_ids_are_authorized_and_only_two_require_a_runner() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -115,6 +170,7 @@ fn only_system_fix_ids_are_authorized_and_only_two_require_a_runner() {
         "cpu",
         "gpu",
         "memory",
+        "ramchannels",
         "gamefiles",
         "overlays",
         "remappers",

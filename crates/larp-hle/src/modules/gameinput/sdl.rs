@@ -56,6 +56,10 @@ const RUMBLE_RESEND: Duration = Duration::from_secs(1);
 const TRIGGER_DOWN: i16 = 16384;
 
 const SDL_INIT_GAMEPAD: u32 = 0x2000;
+/// `SDL_HintPriority::SDL_HINT_OVERRIDE` (`SDL_hints.h`): overrides even
+/// environment variables (e.g. Steam-injected `SDL_*` hints) so PlayStation
+/// pads stay with the native HID reader (#4722).
+const SDL_HINT_OVERRIDE: c_int = 2;
 
 /// `SDL_GamepadButton` by position (south: Xbox A, PlayStation cross), and
 /// our bit for it. Touchpad click (20) maps to `VIEW` alongside Back (4),
@@ -98,8 +102,8 @@ const HINTS: [(&CStr, &CStr); 3] = [
 /// Hints that keep SDL away from Sony's pads (its HIDAPI drivers and its
 /// gamepad list), so the layer's own HID reader (`playstation.rs`) owns them:
 /// only that reader sends the title's adaptive-trigger effects, light bar and
-/// PS5 rumble. SDL would otherwise read them first and the HID reader would
-/// stand aside (larpcity/larp's docs: "Not with SDL3.dll").
+/// PS5 rumble. If SDL still lists a PlayStation pad, Auto and Both defer to
+/// SDL while Native prefers a reporting HID pad.
 const PS_TO_HID_HINTS: [(&CStr, &CStr); 3] = [
     (c"SDL_JOYSTICK_HIDAPI_PS4", c"0"),
     (c"SDL_JOYSTICK_HIDAPI_PS5", c"0"),
@@ -132,9 +136,13 @@ type Export = unsafe extern "system" fn() -> isize;
 
 /// The SDL functions used, with their signatures from SDL 3.4's headers.
 macro_rules! api {
-    ($($field:ident: $name:literal => $ty:ty,)*) => {
+    (
+        $($field:ident: $name:literal => $ty:ty,)*
+        $(@optional { $($opt_field:ident: $opt_name:literal => $opt_ty:ty,)* })?
+    ) => {
         struct Api {
             $($field: $ty,)*
+            $($($opt_field: Option<$opt_ty>,)*)?
         }
 
         impl Api {
@@ -145,6 +153,10 @@ macro_rules! api {
                         // SAFETY: SDL's export of that name, of that signature.
                         unsafe { std::mem::transmute::<Export, $ty>(f) }
                     },)*
+                    $($($opt_field: find($opt_name).ok().map(|f| {
+                        // SAFETY: SDL's optional export of that name, of that signature.
+                        unsafe { std::mem::transmute::<Export, $opt_ty>(f) }
+                    }),)*)?
                 })
             }
         }
@@ -170,6 +182,32 @@ api! {
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    @optional {
+        set_hint_with_priority: c"SDL_SetHintWithPriority" => unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> bool,
+    }
+}
+
+/// Applies [`PS_TO_HID_HINTS`] with [`SDL_HINT_OVERRIDE`] priority when
+/// `SDL_SetHintWithPriority` is available so Steam-injected `SDL_*`
+/// environment variables cannot hijack PlayStation controllers away from
+/// native HID, falling back to `SDL_SetHint` if the symbol is absent.
+///
+/// # Safety
+/// The function pointers must be valid SDL hint setters callable on this thread.
+unsafe fn apply_ps_to_hid_hints(
+    set_hint: unsafe extern "C" fn(*const c_char, *const c_char) -> bool,
+    set_hint_with_priority: Option<unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> bool>,
+) {
+    for (name, value) in PS_TO_HID_HINTS {
+        // SAFETY: static NUL-terminated hint strings and valid SDL callbacks.
+        unsafe {
+            if let Some(with_priority) = set_hint_with_priority {
+                with_priority(name.as_ptr(), value.as_ptr(), SDL_HINT_OVERRIDE);
+            } else {
+                set_hint(name.as_ptr(), value.as_ptr());
+            }
+        }
+    }
 }
 
 impl Api {
@@ -349,10 +387,10 @@ fn sdl() -> Result<(Api, String), String> {
             (api.set_hint)(name.as_ptr(), value.as_ptr());
         }
         if ps_pads_to_hid() {
-            for (name, value) in PS_TO_HID_HINTS {
-                (api.set_hint)(name.as_ptr(), value.as_ptr());
-            }
-            tracing::info!("host pads: PlayStation pads left to the HID reader (adaptive triggers, light bar, rumble). LARP_DS_SDL=1 selects SDL in Auto or Both mode only");
+            apply_ps_to_hid_hints(api.set_hint, api.set_hint_with_priority);
+            tracing::info!(
+                "host pads: asked SDL to leave PlayStation pads to the HID reader (adaptive triggers, light bar, rumble). LARP_DS_SDL=1 selects SDL in Auto or Both mode only"
+            );
         }
         if !(api.init)(SDL_INIT_GAMEPAD) {
             let why = api.error();
@@ -693,5 +731,49 @@ mod tests {
         // Guide (5), Misc1 (15), Paddles (16..=19), Misc2+ (21..=25).
         assert_eq!(buttons_from(|b| matches!(b, 5 | 15..=19 | 21..=25)), 0);
         assert_eq!(buttons_from(|b| b == 0 || b == 6 || b == 20), A | MENU | VIEW);
+    }
+
+    #[test]
+    fn ps_to_hid_hints_use_override_priority_and_fall_back_when_absent() {
+        use std::sync::Mutex;
+
+        static CALLS: Mutex<Vec<(String, String, Option<c_int>)>> = Mutex::new(Vec::new());
+
+        unsafe extern "C" fn mock_set_hint(name: *const c_char, value: *const c_char) -> bool {
+            let name = unsafe { CStr::from_ptr(name) }.to_str().unwrap().to_owned();
+            let value = unsafe { CStr::from_ptr(value) }.to_str().unwrap().to_owned();
+            CALLS.lock().unwrap().push((name, value, None));
+            true
+        }
+
+        unsafe extern "C" fn mock_set_hint_with_priority(
+            name: *const c_char,
+            value: *const c_char,
+            priority: c_int,
+        ) -> bool {
+            let name = unsafe { CStr::from_ptr(name) }.to_str().unwrap().to_owned();
+            let value = unsafe { CStr::from_ptr(value) }.to_str().unwrap().to_owned();
+            CALLS.lock().unwrap().push((name, value, Some(priority)));
+            true
+        }
+
+        let expected = |prio: Option<c_int>| -> Vec<(String, String, Option<c_int>)> {
+            PS_TO_HID_HINTS
+                .iter()
+                .map(|(k, v)| (k.to_str().unwrap().to_owned(), v.to_str().unwrap().to_owned(), prio))
+                .collect()
+        };
+
+        // Hold one mutex around the static recorder so parallel runs never interleave.
+        static GUARD: Mutex<()> = Mutex::new(());
+        let _lock = GUARD.lock().unwrap();
+
+        CALLS.lock().unwrap().clear();
+        unsafe { apply_ps_to_hid_hints(mock_set_hint, Some(mock_set_hint_with_priority)) };
+        assert_eq!(*CALLS.lock().unwrap(), expected(Some(SDL_HINT_OVERRIDE)));
+
+        CALLS.lock().unwrap().clear();
+        unsafe { apply_ps_to_hid_hints(mock_set_hint, None) };
+        assert_eq!(*CALLS.lock().unwrap(), expected(None));
     }
 }

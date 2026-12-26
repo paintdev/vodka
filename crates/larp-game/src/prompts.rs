@@ -12,7 +12,7 @@
 //! title's animated prompts keep their own pictures.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use larp_core::pad::{
@@ -221,6 +221,18 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
         0x79 => "F10",
         0x7A => "F11",
         0x7B => "F12",
+        0x7C => "F13",
+        0x7D => "F14",
+        0x7E => "F15",
+        0x7F => "F16",
+        0x80 => "F17",
+        0x81 => "F18",
+        0x82 => "F19",
+        0x83 => "F20",
+        0x84 => "F21",
+        0x85 => "F22",
+        0x86 => "F23",
+        0x87 => "F24",
         b'0'..=b'9' => {
             let at = usize::from(virtual_key - b'0');
             DIGITS.get(at..=at)?
@@ -248,22 +260,27 @@ pub fn use_printed_letters(printed: [u8; 26]) -> bool {
 
 /// The keys F1's MOUSE AND KEYBOARD binds to each control (`bindings.ini`),
 /// when it is on: the prompts show those in place of the stand-in pad's.
-static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
+/// Issue #4690: stored in a `RwLock` instead of `OnceLock` so live binding
+/// reloads (e.g. from F10 -> Key bindings) refresh subsequent prompt draws.
+static BOUND_KEYS: RwLock<Option<Vec<(PadControl, Vec<u8>)>>> = RwLock::new(None);
 
 /// Has the prompts show `keys` (each control's keys, first choice first)
-/// instead of the stand-in pad's. Called before the hook is placed; `false`
-/// when keys were given already. A control that none of its keys can name
-/// (bound to the mouse wheel, or not at all: the right stick is the mouse)
-/// keeps its gamepad picture.
+/// instead of the stand-in pad's. Returns `true` on initial registration and
+/// updates the live bindings on subsequent calls. A control that none of its
+/// keys can name (bound to the mouse wheel, or not at all: the right stick is
+/// the mouse) keeps its gamepad picture.
 pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
-    BOUND_KEYS.set(keys).is_ok()
+    let mut guard = BOUND_KEYS.write().unwrap_or_else(|e| e.into_inner());
+    let first = guard.is_none();
+    *guard = Some(keys);
+    first
 }
 
 // Keep controller pictures and menu bindings independent of gameplay. The
 // title caches icons, so swap the *keyboard child* of a live icon, never the
 // icon class itself. One nibble per physical pad source holds the inverse
 // mapping into the movie's prebuilt labels. Zero selects the usual key cap.
-static DRIVING_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
+static DRIVING_KEYS: RwLock<Option<Vec<(PadControl, Vec<u8>)>>> = RwLock::new(None);
 static KEY_CAPS: AtomicU64 = AtomicU64::new(0);
 // Title icon numbers in 0x3000..0x300f source order.
 const PAD_ICONS: [u32; 16] = [4, 7, 5, 6, 33, 31, 30, 32, 34, 35, 16, 36, 37, 25, 39, 38];
@@ -284,7 +301,11 @@ const LITERAL_LOOK: usize = DRIVE_LOOK + DRIVE_SOURCES.len();
 const _: () = assert!(FOOT_SOURCES[FOOT_SOURCES.len() - 1] == DRIVE_SOURCES[0] && LITERAL_LOOK - 2 <= 15);
 
 pub fn use_driving_keys(keys: Vec<(PadControl, Vec<u8>)>) {
-    let _ = DRIVING_KEYS.set(keys);
+    *DRIVING_KEYS.write().unwrap_or_else(|e| e.into_inner()) = Some(keys);
+}
+
+pub(crate) fn driving_keys_snapshot() -> Option<Vec<(PadControl, Vec<u8>)>> {
+    DRIVING_KEYS.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -383,7 +404,8 @@ impl KeyCapLayout {
 }
 
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
+    let guard = BOUND_KEYS.read().unwrap_or_else(|e| e.into_inner());
+    labels_for(guard.as_deref(), controls)
 }
 
 /// [`input_labels`] with the bound keys given: with them, a control shows
@@ -951,8 +973,13 @@ fn add_gameplay_caps(classes: &mut Vec<Vec<u8>>, number: u32, key_icons: u64, dr
     let keyboard = alternate_platform(Some(Style::KeyCaps));
     for source in FOOT_SOURCES {
         let icon = PAD_ICONS[usize::from(source)];
-        let shown = if key_icons & (1 << icon) != 0 { icon } else { number };
-        classes.push(icon_class(keyboard, shown));
+        // The destination's literal key may now press a different button.
+        // If the source sprite couldn't be copied, keep the destination's pad picture.
+        classes.push(if key_icons & (1 << icon) != 0 {
+            icon_class(keyboard, icon)
+        } else {
+            classes[0].clone()
+        });
     }
     // Exit already has the last on-foot look (Y).
     let driving = |icon| {
@@ -1284,6 +1311,40 @@ mod tests {
         assert_eq!(partial.marker(5), 1); // B still works despite the collision
         assert_eq!(layout(7).foot_label(7), Some(5)); // R once the cycle is complete
         assert_eq!(KeyCapLayout::default().marker(7), 1); // menu X stays literal
+    }
+
+    #[test]
+    fn missing_source_cap_keeps_the_destination_button_instead_of_a_stale_key() {
+        use super::{KeyCapLayout, Style, add_gameplay_caps, alternate_platform, icon_class};
+
+        // Standard routes LS (Ctrl) to B and B (R) to X. Menus keep literal B.
+        let standard = KeyCapLayout::foot(|source| match source {
+            6 => 10, 10 => 5, 5 => 7, 7 => 6, other => other,
+        });
+        let keyboard = alternate_platform(Some(Style::KeyCaps));
+        let selected = |layout: KeyCapLayout, button: u8, available| {
+            let number = super::PAD_ICONS[usize::from(button)];
+            let mut names = super::LOOKS.map(|style| icon_class(alternate_platform(style), number)).to_vec();
+            add_gameplay_caps(&mut names, number, available, 0);
+            names[layout.marker(button)].clone()
+        };
+
+        // A masked LS sprite cannot be copied into the keyboard movie.
+        let icons = known_icons();
+        let mut parts = parts(&icons);
+        let ls = icons.iter().position(|&(number, _)| number == 16).unwrap();
+        parts.sprites[ls].1[2] = mask(3, 1602);
+        let own = parts.movie();
+        let bound = [(PadControl::LeftStick, vec![0x11]), (PadControl::B, vec![b'R'])];
+        let keys = super::draw_key_caps(&own, &square, &|c| super::labels_for(Some(&bound), c)).unwrap();
+        let looks: [(Option<Style>, &[u8]); 2] = [(None, &own), (Some(Style::KeyCaps), &keys)];
+        let (_, exported) = super::with_alternates(&keys, &looks, None).unwrap();
+        let available = exported[1].numbers;
+        assert_eq!(available & (1 << 16), 0);
+        assert_eq!(selected(standard, 5, available), icon_class(alternate_platform(None), 31));
+        assert_eq!(selected(standard, 7, available), icon_class(keyboard, 31));
+        assert_eq!(selected(standard, 5, u64::MAX), icon_class(keyboard, 16));
+        assert_eq!(selected(KeyCapLayout::default(), 5, available), icon_class(keyboard, 31));
     }
 
     #[test]

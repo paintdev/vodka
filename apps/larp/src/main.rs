@@ -4,10 +4,13 @@
 //! the user's cache directory (outside the repository).
 
 mod agility;
+mod batch_contexts;
 mod census;
 mod copyback;
 mod evidence;
 mod first_person_fov;
+mod guarded;
+mod hair;
 mod heap_events;
 mod hooks;
 mod inspect;

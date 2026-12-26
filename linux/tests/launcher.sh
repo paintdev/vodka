@@ -104,23 +104,31 @@ expect_proton() {
     fi
 }
 reject 'Install GE-Proton' env -u PROTONPATH bash "$run" --print-env --config
+install_fake_proton "$flatpak/steamapps/common/Proton - Experimental"
+expect_proton "$flatpak/steamapps/common/Proton - Experimental" warn
 install_fake_proton "$steam/compatibilitytools.d/GE-Proton-custom"
 expect_proton "$steam/compatibilitytools.d/GE-Proton-custom" warn
 install_fake_proton "$steam/compatibilitytools.d/GE-Proton11-9"
 install_fake_proton "$system/GE-Proton11-15"
 expect_proton "$system/GE-Proton11-15" warn
-install_fake_proton "$flatpak/steamapps/common/Proton - Experimental"
-expect_proton "$flatpak/steamapps/common/Proton - Experimental"
 install_fake_proton "$system/GE-Proton11-16"
 expect_proton "$system/GE-Proton11-16"
 install_fake_proton "$HOME/.steam/root/compatibilitytools.d/GE-Proton11-17"
 install_fake_proton "$steam/compatibilitytools.d/GE-Proton12-1"
 chmod -x "$steam/compatibilitytools.d/GE-Proton12-1/proton"
 expect_proton "$HOME/.steam/root/compatibilitytools.d/GE-Proton11-17"
+install_fake_proton "$HOME/.steam/root/compatibilitytools.d/GE-Proton11-17-1"
+expect_proton "$HOME/.steam/root/compatibilitytools.d/GE-Proton11-17-1"
+install_fake_proton "$HOME/.steam/root/compatibilitytools.d/GE-Proton11-17.2"
+expect_proton "$HOME/.steam/root/compatibilitytools.d/GE-Proton11-17.2"
+install_fake_proton "$HOME/.steam/root/compatibilitytools.d/GE-Proton11-17-10"
+expect_proton "$HOME/.steam/root/compatibilitytools.d/GE-Proton11-17-10"
 chmod +x "$steam/compatibilitytools.d/GE-Proton12-1/proton"
 expect_proton "$steam/compatibilitytools.d/GE-Proton12-1"
 install_fake_proton "$flatpak/compatibilitytools.d/GE-Proton12-2"
 expect_proton "$flatpak/compatibilitytools.d/GE-Proton12-2"
+install_fake_proton "$flatpak/compatibilitytools.d/GE-Proton12-2-1"
+expect_proton "$flatpak/compatibilitytools.d/GE-Proton12-2-1"
 PROTONPATH="$system/GE-Proton11-15" bash "$run" --print-env --config > "$scratch/discovered"
 grep -Fxq "PROTONPATH=$system/GE-Proton11-15" "$scratch/discovered"
 bash "$run" --print-env "$game" > "$scratch/env"

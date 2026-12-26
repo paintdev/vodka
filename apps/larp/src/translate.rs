@@ -220,8 +220,8 @@ pub fn run(
     jobs: Option<usize>,
 ) -> Result<()> {
     let paths = crate::default_paths(paths)?;
-    // As the layer does, with our replacements (`shader_replace`).
-    shader_replace::open().map_err(anyhow::Error::msg)?;
+    // As the layer does, with our replacements (`shader_replace`) and AMD built-ins.
+    crate::guarded::open()?;
     // `LARP_HOST_MAX_WAVE=32`: translate as for a host whose waves have
     // at most 32 lanes (as the runtime does on such a card).
     if let Some(n) = std::env::var("LARP_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {

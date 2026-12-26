@@ -354,29 +354,216 @@ fn face_rig_supported(amd: bool, wine: bool, wave: u32, null: u32, heap_view: u3
 }
 
 // #939 (ly05010419, LarpCity #5603): only bypass the Blackwell workaround
-// for the known structured -O3 builds (DXC 1.9.2602.17 and legacy DXC 1.8.2502.11,
-// cs_6_6, -Qstrip_reflect). load() validates the container and recalculates this digest.
-// Older packs, custom replacements and other compiler outputs keep the guarded path.
+// for the known structured -O3 builds (DXC 1.8.2502.11 and pinned DXC 1.9.2602.17,
+// cs_6_6, -Qstrip_reflect, updated for #3916 wide lighting tiles). load() validates
+// the container and recalculates this digest. Older packs, custom replacements and
+// other compiler outputs keep the guarded path.
 const STRUCTURED_SHADOW_DXC18: [u8; 16] = [
-    0x81, 0xe6, 0xd9, 0xbc, 0xb4, 0xe0, 0x88, 0x58, 0x03, 0xea, 0x12, 0x92, 0xe8, 0x74, 0x84, 0xa3,
+    0xaf, 0xb9, 0xf2, 0x64, 0x64, 0xb9, 0x07, 0xde, 0x1f, 0x59, 0x15, 0x91, 0xde, 0xbd, 0xa6, 0x0b,
 ];
 const STRUCTURED_SHADOW_DXC19: [u8; 16] = [
-    0x6f, 0xb8, 0xd1, 0x0f, 0x4b, 0xe5, 0xb7, 0x3e, 0xb4, 0xad, 0x39, 0xf9, 0x53, 0x4c, 0x2d, 0x9a,
+    0x08, 0x79, 0xdd, 0x1c, 0x99, 0xa7, 0x10, 0xeb, 0x2e, 0x41, 0x8a, 0x2f, 0x3b, 0x42, 0x4c, 0x1f,
 ];
+#[cfg(test)]
+const STRUCTURED_SHADOW: [u8; 16] = STRUCTURED_SHADOW_DXC19;
 
 fn structured_shadow(bytes: &[u8]) -> bool {
     bytes.len() == 40_636
         && (bytes[4..20] == STRUCTURED_SHADOW_DXC19 || bytes[4..20] == STRUCTURED_SHADOW_DXC18)
 }
 
+// #4902: pre-v0.9.0 replacements share an 8-bit tile column with the old
+// translator. Refuse only known binaries, so custom wide-tile builds still
+// work. Size is a cheap filter, never evidence without the full BLAKE3 digest.
+// v0.8.1 writer, readers and both shadow variants, then two older writers.
+const LEGACY_TILE_DXIL: &[(usize, &str)] = &[
+    (300_020, "5fe06ae9c0a0377c5e9d692313bcf571d71ebe325af4b6150d550f23f230f17a"), // 1250dc0656b3c091
+    (40_456, "b25889e0dae4ea5b09da4c32b3a8eb015fda98d7c4005afdcf25750d08d9c86c"), // 17829ac71aab4e8d
+    (40_636, "03cea6971f8412b576b323b0c4b965f6e5ecf61cc73e3813fef27e65cd3347cb"), // 191ecaed66eea3b1
+    (289_836, "1c8aa6fe2cd28629dc37f747275d893654261acb493363c663e113e4abee5158"), // 221925bf9ed4e06e
+    (206_220, "0d4d4bde8430c2f8f64155a24fa78ed4834c77853af6610e9c63e4d4245cb4e5"), // 22f3f0f74693bff9
+    (200_448, "0ad8cf4981adeb2674a77f2f0956c93a53972cc02dec5276d2b7fda75f855528"), // 534b3645dd344ab2
+    (245_936, "90634740da783dd9c086d9894b7b5ed975f6578172e0dc5ee5c614bd60243a77"), // 693d1d787d4a22eb
+    (333_200, "e76243686274626c9c66bffeced1221ae5a1a80c4d8e3bbbb16120370f513144"), // 7ec122fc9eedf367
+    (219_156, "a41160ef01a098a5fdf4193136fae6da8cc9dbb6d5deb4193b6dd2ec2b52998b"), // 813783478ebb80e6
+    (30_476, "2d5934c1f54dc3d05342cbff557f9ec00a45808862f93ce0261cec921cd179fa"), // a1b20bc47e3c9597
+    (243_600, "0f3ee7c5a76226881e06a2c9b3eb5d86b2c3f08b6c66bade73cf3fa7c3ebf27a"), // a41f0b553a07e79d
+    (42_268, "b2324d3152a35aec70ce801bae34ffdb52feb93ebbac4b4113fe7d5946c22787"), // afeea48bbb9913ad
+    (12_556, "1aff90e87cb39848472d20bba7fd0a6dcb4b37c489a092626a3a2b4d4d9a614c"), // b8f3f7979d6bbc50
+    (31_552, "f9490cf2c43ba8e80336bd4de589f1d0d294c3cae8d115efe54c9b52817815b6"), // e8c962358d862e3f
+    (279_560, "d0b0f5d4e3003c24f989b831f47c7cf28bb7b8be35280ca871e4f6b3b1c343ab"), // fb515ca95d694c18
+    (327_640, "3ff0d9f8a2da491ad60b28ee50d1464c89e0e95e8d1817621178370996a4f918"), // ffd9788ba9fec033
+    (113_784, "c1c10edf3a19db0a4be9cf2f7dbe5873ebda73615196d6825b6da6119ecbef5d"), // nvidia-od/191ecaed66eea3b1
+    (12_584, "3a6e1934f002089ab1c246c7460138757cd4c3989649a34a595bba84046d8eed"), // b8f3f7979d6bbc50 (larp-60fps)
+    (12_540, "2327e32c3b4c18f732164daf305e0bdccce16985ef313505f31c81bcde8b61b5"), // heap-2097152/b8f3f7979d6bbc50 (LarpCity 1.3.1)
+];
+
+fn legacy_tile_dxil(bytes: &[u8]) -> bool {
+    LEGACY_TILE_DXIL.iter().any(|&(size, digest)| {
+        bytes.len() == size && blake3::hash(bytes).to_hex().as_str() == digest
+    })
+}
+
+const SHADOW_OD_PATH: &str = "nvidia-od/191ecaed66eea3b1.compute.dxil";
+
 struct Replacements {
     files: HashMap<ReplacementKey, File>,
-    // The folder opens before adapter selection. Only the affected host reads this file.
+    // The folder opens before adapter selection. Only the affected host activates this file.
     shadow_od: OnceLock<Option<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
 static FOLDER: OnceLock<Result<Replacements, String>> = OnceLock::new();
+
+/// The program's own AMD-only built-in replacements ([`built_in`]),
+/// ported from `VGLALALA/vodka-rdna` (GPL-3.0-or-later).
+static BUILT_IN: OnceLock<HashMap<ReplacementKey, File>> = OnceLock::new();
+
+const STRAND_SIM_KEYS: [ReplacementKey; 4] = [
+    (ReplacementHash(0x4115_dd63_f99a_09d7), "compute"),
+    (ReplacementHash(0x1ea7_e2db_f731_c8dc), "compute"),
+    (ReplacementHash(0x4a05_640e_c167_18ad), "compute"),
+    (ReplacementHash(0x889d_32cc_4e66_8148), "compute"),
+];
+
+const RDNA_OPT_KEYS: [ReplacementKey; 1] = [
+    (ReplacementHash(0x456f_02b5_2910_aabc), "pixel"),
+];
+
+/// Subset of built-in replacements compiled with `[WaveSize(32)]` and thus
+/// requiring a host device whose `WaveLaneCountMin <= 32`.
+const WAVE32_OPT_KEYS: [ReplacementKey; 2] = [
+    (ReplacementHash(0x1ea7_e2db_f731_c8dc), "compute"),
+    (ReplacementHash(0x889d_32cc_4e66_8148), "compute"),
+];
+
+fn opt_switch_enabled(raw: Option<&str>) -> bool {
+    raw.is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn strand_sim_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| opt_switch_enabled(std::env::var("LARP_SMH_OPT").ok().as_deref()))
+}
+
+fn rdna_opt_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| opt_switch_enabled(std::env::var("LARP_RDNA_OPT").ok().as_deref()))
+}
+
+fn strand_sim_supported(
+    is_radeon: bool,
+    enabled: bool,
+    min_wave: u32,
+    max_wave: u32,
+    needs_wave32: bool,
+    null: u32,
+    heap_view: u32,
+) -> bool {
+    let wave_ok = if needs_wave32 {
+        min_wave > 0 && min_wave <= 32 && max_wave >= 32
+    } else {
+        max_wave >= 64
+    };
+    is_radeon && enabled && wave_ok && null == 999_999 && heap_view == 606_783
+}
+
+fn rdna_opt_supported(
+    is_radeon: bool,
+    enabled: bool,
+    min_wave: u32,
+    max_wave: u32,
+    needs_wave32: bool,
+    null: u32,
+    heap_view: u32,
+) -> bool {
+    is_radeon
+        && enabled
+        && (!needs_wave32 || (min_wave > 0 && min_wave <= 32 && max_wave >= 32))
+        && null == 999_999
+        && heap_view == 606_783
+}
+
+fn built_in_supported(key: ReplacementKey) -> bool {
+    let is_radeon = crate::vendor::translator_amd();
+    let min_wave = crate::host::host_min_wave();
+    let max_wave = larp_shader::emit::host_max_wave();
+    let needs_wave32 = WAVE32_OPT_KEYS.contains(&key);
+    let null = larp_shader::emit::view_heap_limit();
+    let heap_view = larp_shader::emit::heap_view_slot();
+    if STRAND_SIM_KEYS.contains(&key) {
+        return strand_sim_supported(is_radeon, strand_sim_enabled(), min_wave, max_wave, needs_wave32, null, heap_view);
+    }
+    if RDNA_OPT_KEYS.contains(&key) {
+        return rdna_opt_supported(is_radeon, rdna_opt_enabled(), min_wave, max_wave, needs_wave32, null, heap_view);
+    }
+    false
+}
+
+/// The program's own replacements, active on Radeon hosts only.
+fn built_in_used() -> Option<&'static HashMap<ReplacementKey, File>> {
+    BUILT_IN.get().filter(|_| crate::vendor::translator_amd())
+}
+
+fn dispatch_x_divisor_for(key: ReplacementKey, active: bool, is_built_in: bool) -> u32 {
+    if !active || !is_built_in {
+        return 1;
+    }
+    match (key.0.0, key.1) {
+        (0x1ea7_e2db_f731_c8dc, "compute") => 32,
+        (0x889d_32cc_4e66_8148, "compute") => 4,
+        _ => 1,
+    }
+}
+
+/// Thread-group X divisor for a replaced compute pipeline (`1` when unscaled).
+pub(crate) fn dispatch_x_divisor(hash: &str, stage: &str) -> u32 {
+    let Some(stage) = STAGES.iter().find(|s| s.0 == stage).map(|s| s.0) else {
+        return 1;
+    };
+    let Some(hash) = ReplacementHash::parse(hash) else {
+        return 1;
+    };
+    let key = (hash, stage);
+    dispatch_x_divisor_for(
+        key,
+        built_in_supported(key),
+        built_in_used().is_some_and(|own| own.contains_key(&key)),
+    )
+}
+
+fn parse_built_in_views(declared: &str) -> Result<(Vec<View>, bool), String> {
+    if declared.trim().is_empty() {
+        return Ok((Vec::new(), false));
+    }
+    parse_views(declared)
+}
+
+/// Registers AMD-only built-in replacements carried by the binary:
+/// `("<hash>.<stage>", dxil_bytes, views_text)`. Call before [`open`].
+/// Returns how many were parsed and accepted.
+pub fn built_in(brought: &[(&str, &[u8], &str)]) -> usize {
+    BUILT_IN
+        .get_or_init(|| {
+            let mut files = HashMap::new();
+            for (name, bytes, declared) in brought {
+                let name = format!("{name}.dxil");
+                let loaded = load_bytes(&name, Path::new("(built in)").join(&name), bytes.to_vec(), false)
+                    .and_then(|(key, mut file)| {
+                        (file.views, file.heap) = parse_built_in_views(declared)?;
+                        Ok((key, file))
+                    });
+                match loaded {
+                    Ok((key, file)) => {
+                        files.insert(key, file);
+                    }
+                    Err(why) => tracing::warn!(name, "built-in shader replacement refused: {why}; the folder's is used"),
+                }
+            }
+            files
+        })
+        .len()
+}
 
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
@@ -410,6 +597,9 @@ struct Interface {
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let key = (ReplacementHash::parse(hash)?, stage);
+    if let Some(own) = built_in_used().filter(|_| built_in_supported(key)).and_then(|own| own.get(&key)) {
+        return Some(own);
+    }
     files().active(key, crate::host::shadow_od())
 }
 
@@ -443,7 +633,7 @@ fn files() -> &'static Replacements {
 /// and `.interface`), for the pipeline warm manifest (`pipeline::manifest`).
 pub(crate) fn identity() -> [u8; 32] {
     match FOLDER.get() {
-        Some(Ok(files)) => files.identity(crate::host::shadow_od()),
+        Some(Ok(files)) => files.identity_with(built_in_used(), crate::host::shadow_od(), built_in_supported),
         _ => *blake3::hash(b"no shader replacements").as_bytes(),
     }
 }
@@ -493,16 +683,39 @@ impl Replacements {
             .as_ref()
     }
 
+    #[cfg(test)]
     fn identity(&self, use_od: bool) -> [u8; 32] {
+        self.identity_with(None, use_od, |_| false)
+    }
+
+    fn identity_with(
+        &self,
+        own: Option<&HashMap<ReplacementKey, File>>,
+        use_od: bool,
+        supported: impl Fn(ReplacementKey) -> bool,
+    ) -> [u8; 32] {
         let mut hash = blake3::Hasher::new();
         // A replacement for another adapter must not change even the file
         // count. A missing required sidecar still needs its refusal marker.
-        let mut selected = Vec::with_capacity(self.files.len());
+        // When `own` is `None` (all non-Radeon hosts), the loop produces the
+        // exact same byte stream as before so existing caches stay warm.
+        let mut selected = Vec::with_capacity(self.files.len() + own.map_or(0, HashMap::len));
         for &key in self.files.keys() {
+            if let Some(built_in_file) = own.filter(|_| supported(key)).and_then(|m| m.get(&key)) {
+                selected.push((key, Some(built_in_file), false));
+                continue;
+            }
             let file = self.active(key, use_od);
             let guarded = self.needs_sidecar(key, use_od);
             if file.is_some() || guarded {
                 selected.push((key, file, guarded));
+            }
+        }
+        if let Some(own) = own {
+            for (&key, file) in own {
+                if !self.files.contains_key(&key) && supported(key) {
+                    selected.push((key, Some(file), false));
+                }
             }
         }
         selected.sort_unstable_by_key(|(key, _, _)| (key.0.0, key.1));
@@ -627,9 +840,13 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "tuavs"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
+    let mut legacy = Vec::new();
     for path in paths {
         match load_file(&path, bundled) {
             Ok((key, file)) => {
+                if key.1 == "compute" && legacy_tile_dxil(&file.bytes) {
+                    legacy.push(format!("{}.compute.dxil", key.0));
+                }
                 files.insert(key, file);
             }
             Err(why) => {
@@ -637,6 +854,23 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
                 tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
             }
         }
+    }
+    // The guarded variant is normally loaded only after adapter selection.
+    // Check it here too, before either preparation or gameplay can start.
+    let od = dir.join(SHADOW_OD_PATH);
+    if od.metadata().is_ok_and(|meta| {
+        meta.is_file() && LEGACY_TILE_DXIL.iter().any(|&(size, _)| meta.len() == size as u64)
+    }) && std::fs::read(od).is_ok_and(|bytes| legacy_tile_dxil(&bytes)) {
+        legacy.push(SHADOW_OD_PATH.to_owned());
+    }
+    if !legacy.is_empty() {
+        return Err(format!(
+            "Incompatible lighting-tile shaders: pre-v0.9.0 shaders use an 8-bit tile layout. \
+             This v0.9.0+ vodka.exe uses a 9-bit wide-tile layout. Mixing them causes horizontal \
+             shadow striping and broken lighting. Restore vodka.exe and shader-replace/ together \
+             from the same complete VODKA REVIVED release. Folder {}. Affected files: {}",
+            dir.display(), legacy.join(", ")
+        ));
     }
     for path in declarations {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
@@ -839,7 +1073,10 @@ fn key(name: &str, suffix: &str) -> Option<(ReplacementHash, &'static str, Shade
 /// ([`View`]); and a line `heap` for a replacement that also picks
 /// structures from the view heap. Whether it has that line.
 fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
+    parse_views(&std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?)
+}
+
+fn parse_views(text: &str) -> Result<(Vec<View>, bool), String> {
     let mut views: Vec<View> = Vec::new();
     let mut heap = false;
     for (n, line) in text.lines().enumerate() {
@@ -1154,18 +1391,26 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
 fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
-    // The guarded variant is loaded lazily after adapter selection.
-    load_file(path, path.parent().and_then(Path::parent).is_some_and(bundled_dir))
+    // The guarded variant may have changed since open().
+    let (key, file) = load_file(path, path.parent().and_then(Path::parent).is_some_and(bundled_dir))?;
+    if legacy_tile_dxil(&file.bytes) {
+        return Err("incompatible pre-v0.9.0 lighting-tile shader".to_owned());
+    }
+    Ok((key, file))
 }
 
 fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
+    load_bytes(name, path.to_owned(), bytes, bundled)
+}
+
+fn load_bytes(name: &str, path: PathBuf, mut bytes: Vec<u8>, bundled: bool) -> Result<(ReplacementKey, File), String> {
     let Some((hash, stage, kind)) = key(name, ".dxil") else {
         return Err(
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
         );
     };
-    let mut bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
     let c = Container::parse(&bytes).map_err(|e| format!("its container does not parse ({e})"))?;
     if c.size != bytes.len() {
         return Err(format!("{} bytes, its container {}", bytes.len(), c.size));
@@ -1188,7 +1433,7 @@ fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), Strin
         bytes[4..20].copy_from_slice(&digest);
     }
     let file = File {
-        path: path.to_owned(),
+        path,
         bytes,
         digest_set,
         bindings,
@@ -1708,6 +1953,8 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::{File, ReplacementHash, Replacements, SHADOW, key, retired};
+    use std::{collections::HashMap, path::PathBuf};
+    use super::{dispatch_x_divisor_for, opt_switch_enabled, rdna_opt_supported, strand_sim_supported};
     use std::sync::OnceLock;
 
     #[test]
@@ -1731,6 +1978,40 @@ mod tests {
         std::env::var_os("LARP_SHADER_REPLACE").map(std::path::PathBuf::from).unwrap_or_else(|| {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist/vodka-win64/shader-replace")
         })
+    }
+
+    #[test]
+    fn legacy_tiles_require_an_exact_digest_even_for_same_size_shadows() {
+        for &(size, digest) in super::LEGACY_TILE_DXIL {
+            assert!(blake3::Hash::from_hex(digest).is_ok());
+            assert!(!super::legacy_tile_dxil(&vec![0; size]));
+        }
+    }
+
+    // Real release fixtures stay outside the source tree. Check every
+    // reader independently so a working writer check cannot mask a gap.
+    #[test]
+    #[ignore = "set VODKA_LEGACY_SHADER_REPLACE_DIR to the v0.8.1 shader-replace folder"]
+    fn legacy_tile_pack_is_rejected_even_for_an_explicit_override() {
+        let dir = std::path::PathBuf::from(std::env::var_os("VODKA_LEGACY_SHADER_REPLACE_DIR").unwrap());
+        for bundled in [true, false] {
+            let error = super::read(&dir, bundled).err().expect("legacy pack accepted");
+            assert!(error.contains(&dir.display().to_string()));
+            assert!(error.contains("8-bit") && error.contains("9-bit") && error.contains("vodka.exe"));
+            assert!(error.contains("b8f3f7979d6bbc50.compute.dxil"));
+            assert!(error.contains(super::SHADOW_OD_PATH));
+            assert_eq!(error.matches(".compute.dxil").count(), 17, "{error}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the unpacked v0.9.0 release or LARP_SHADER_REPLACE"]
+    fn wide_tile_pack_is_accepted() {
+        let dir = packaged_dir();
+        let pack = super::read(&dir, true).unwrap();
+        assert!(pack.files.contains_key(&super::SHADOW));
+        assert!(pack.files.contains_key(&(ReplacementHash(0xb8f3_f797_9d6b_bc50), "compute")));
+        assert!(!super::legacy_tile_dxil(&std::fs::read(dir.join(super::SHADOW_OD_PATH)).unwrap()));
     }
 
     // #1107: verify the actual DXIL and its fixed bindings even on a
@@ -1773,13 +2054,14 @@ mod tests {
         let guarded = replacements.active(SHADOW, selected(1692));
         let normal = replacements.active(SHADOW, selected(2147)).expect("load standard shader");
         assert_eq!(normal.path, dir.join(name));
-        // Pin both DXC 1.8.2502.11 release fixtures independently of the
-        // selection logic. A stale allowlist must fail the structured case.
+        // Pin both release fixtures independently of the selection logic.
+        // A stale allowlist must fail the structured case.
         match normal.bytes.len() {
             40_636 => {
+                let d = &normal.bytes[4..20];
                 assert!(
-                    normal.bytes[4..20] == 0x6fb8d10f4be5b73eb4ad39f9534c2d9au128.to_be_bytes()
-                        || normal.bytes[4..20] == 0x81e6d9bcb4e0885803ea1292e87484a3u128.to_be_bytes()
+                    d == 0x0879dd1c99a710eb2e418a2f3b424c1fu128.to_be_bytes()
+                        || d == 0xafb9f26464b907de1f591591debda60bu128.to_be_bytes()
                 );
                 assert_eq!(guarded.expect("structured shader").path, normal.path);
                 assert_eq!(replacements.identity(selected(1692)), replacements.identity(selected(2147)));
@@ -1952,7 +2234,7 @@ mod tests {
         let mut structured = folder(1, None);
         let base = structured.files.get_mut(&SHADOW).unwrap();
         base.bytes.resize(40_636, 0);
-        base.bytes[4..20].copy_from_slice(&0x81e6d9bcb4e0885803ea1292e87484a3u128.to_be_bytes());
+        base.bytes[4..20].copy_from_slice(&super::STRUCTURED_SHADOW);
         assert!(std::ptr::eq(
             structured.active(SHADOW, true).unwrap(),
             structured.active(SHADOW, false).unwrap()
@@ -2127,5 +2409,71 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{hash}.tuavs: {e}"));
             assert!(!cbvs.is_empty() && !srvs.is_empty() && !tsrvs.is_empty() && !tuavs.is_empty());
         }
+    }
+
+    #[test]
+    fn rdna_built_in_gating_and_dispatch_divisors() {
+        let wave32_a = (ReplacementHash(0x1ea7_e2db_f731_c8dc), "compute");
+        let wave32_b = (ReplacementHash(0x889d_32cc_4e66_8148), "compute");
+        let wave64_a = (ReplacementHash(0x4115_dd63_f99a_09d7), "compute");
+        let dof_ps = (ReplacementHash(0x456f_02b5_2910_aabc), "pixel");
+
+        assert_eq!(dispatch_x_divisor_for(wave32_a, true, true), 32);
+        assert_eq!(dispatch_x_divisor_for(wave32_b, true, true), 4);
+        assert_eq!(dispatch_x_divisor_for(wave64_a, true, true), 1);
+        assert_eq!(dispatch_x_divisor_for(dof_ps, true, true), 1);
+        assert_eq!(dispatch_x_divisor_for(wave32_a, false, true), 1);
+        assert_eq!(dispatch_x_divisor_for(wave32_a, true, false), 1);
+
+        // AMD + portable heap + matching wave requirements only.
+        assert!(strand_sim_supported(true, true, 32, 64, true, 999_999, 606_783));
+        assert!(strand_sim_supported(true, true, 32, 64, false, 999_999, 606_783));
+        assert!(!strand_sim_supported(false, true, 32, 64, true, 999_999, 606_783));
+        assert!(!strand_sim_supported(true, false, 32, 64, true, 999_999, 606_783));
+        assert!(!strand_sim_supported(true, true, 64, 64, true, 999_999, 606_783));
+        assert!(!strand_sim_supported(true, true, 0, 64, true, 999_999, 606_783));
+        assert!(!strand_sim_supported(true, true, 32, 32, false, 999_999, 606_783));
+        assert!(!strand_sim_supported(true, true, 32, 64, true, 2_097_151, 606_783));
+        assert!(!strand_sim_supported(true, true, 32, 64, true, 999_999, 1_703_935));
+
+        assert!(rdna_opt_supported(true, true, 32, 64, false, 999_999, 606_783));
+        assert!(!rdna_opt_supported(false, true, 32, 64, false, 999_999, 606_783));
+        assert!(!rdna_opt_supported(true, false, 32, 64, false, 999_999, 606_783));
+        assert!(!rdna_opt_supported(true, true, 32, 64, false, 2_097_151, 606_783));
+
+        for off in ["0", "off", " OFF ", "false", "no"] {
+            assert!(!opt_switch_enabled(Some(off)));
+        }
+        for on in [None, Some(""), Some("1"), Some("on"), Some("true")] {
+            assert!(opt_switch_enabled(on));
+        }
+
+        // Non-Radeon (`own == None`) identity must match legacy `identity(false)` byte-for-byte,
+        // while enabling a built-in changes the digest on Radeon.
+        let make = |name: &str, bytes: &[u8]| File {
+            path: PathBuf::from(name),
+            bytes: bytes.to_vec(),
+            digest_set: false,
+            bindings: Vec::new(),
+            views: Vec::new(),
+            heap: false,
+            cbvs: Vec::new(),
+            srvs: Vec::new(),
+            srv_shift_dword: None,
+            tsrvs: Vec::new(),
+            tsrv_shift_dword: None,
+            tuavs: Vec::new(),
+            interface: None,
+        };
+        let base_key = (ReplacementHash(0x1111_2222_3333_4444), "compute");
+        let folder = Replacements {
+            files: HashMap::from([(base_key, make("base.dxil", b"folder"))]),
+            shadow_od: OnceLock::new(),
+        };
+        let own = HashMap::from([(dof_ps, make("dof.dxil", b"rdna-dof"))]);
+        let baseline = folder.identity(false);
+        assert_eq!(folder.identity_with(None, false, |_| true), baseline);
+        assert_eq!(folder.identity_with(Some(&own), false, |_| false), baseline);
+        assert_ne!(folder.identity_with(Some(&own), false, |_| true), baseline);
     }
 }

@@ -23,7 +23,7 @@
 //!   must lie inside its process's. A new thread starts with its process's
 //!   mask, not its creator's (on Windows; Wine's server does the same), so
 //!   each thread is bound by itself, before it runs anything of its own:
-//!   - the title's main thread first thing (`spawn_main`'s start, [`title_thread`]);
+//!   - the title's main thread first thing (`spawn_main`'s start, [`title_main_thread`]);
 //!   - every thread a title image creates: the title's `CreateThread` is
 //!     this module's, which creates it suspended and binds it ([`CreateThread`]);
 //!   - the layer's threads that run title code (the task queues' workers,
@@ -58,13 +58,19 @@
 //! even when `LARP_AUDIO_CORES=primary` is set.
 //! `LARP_AUDIO_MMCSS=1` opts APU, DSP and time-critical title threads into
 //! Pro Audio. XMA decoders retain their separate `LARP_AUDIO_PRIORITY` policy.
+//!
+//! `LARP_PRIORITY_BOOST=title` limits the title's wake-boost requests to its
+//! main thread and threads it creates. The default keeps wake boosts enabled.
+//! `0` or `allow` forwards the request to Windows for the whole process.
 #![allow(non_snake_case)]
 // Title code calls this through its import table, passing pointers the real
 // API would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::os::windows::io::{AsRawHandle, BorrowedHandle, OwnedHandle};
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Mutex, OnceLock};
@@ -220,25 +226,27 @@ fn fastest_mask(cores: &[(u8, u64)]) -> Option<u64> {
     Some(cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1))
 }
 
+/// Group-0 third-level caches reported by the OS: `(size_bytes, processor_mask)`.
+fn l3_caches() -> Vec<(u64, u64)> {
+    /// A cache's entry: its level at 8, its size at 12, its processors'
+    /// mask at 40 and their group at 48.
+    const ENTRY: usize = 56;
+    described(CACHE)
+        .unwrap_or_default()
+        .iter()
+        .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
+        .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
+        .collect()
+}
+
 /// The host's better cores, as a mask of their processors: of its cores of
 /// the fastest class, those under the largest third-level cache where cache
 /// sizes differ, or one sufficiently large domain when equal-sized L3 caches
 /// span multiple CCDs; otherwise all of that class. `None` where the host
 /// does not describe its cores or has several processor groups.
-fn better(cores: &[(u8, u64)]) -> Option<(u64, u64)> {
-    /// A cache's entry: its level at 8, its size at 12, its processors'
-    /// mask at 40 and their group at 48.
-    const ENTRY: usize = 56;
+fn better(cores: &[(u8, u64)], caches: &[(u64, u64)]) -> Option<(u64, u64)> {
     let fast = fastest_mask(cores)?;
-    // (size, the processors under it) of each third-level cache over them.
-    let caches: Vec<(u64, u64)> = described(CACHE)
-        .unwrap_or_default()
-        .iter()
-        .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
-        .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
-        .filter(|cache| cache.1 & fast != 0)
-        .collect();
-    let under = largest_cache_mask(&caches, fast);
+    let under = largest_cache_mask(caches, fast);
     let preferred = if under & fast != 0 { under & fast } else { fast };
     // A second equal-class cache domain is not an efficiency core.
     Some((preferred, fast))
@@ -292,6 +300,44 @@ pub fn start() {
 static BACKGROUND_MASK: AtomicU64 = AtomicU64::new(0);
 fn spare_cores(allowed: u64, fast: u64) -> u64 {
     let slow = allowed & !fast;
+    if slow.count_ones() >= 4 && (allowed & fast).count_ones() >= 4 { slow } else { 0 }
+}
+
+/// Computes the background E-core mask from the full core & L3 cache topology.
+///
+/// On 3-tier hybrid CPUs (e.g. Intel Core Ultra: P-cores, Compute E-cores, and
+/// L3-less SoC Low-Power E-cores), excludes the lowest efficiency tier and any
+/// cores outside an L3 cache domain so DirectStorage decompression and shader
+/// compilation stay on L3-backed Compute E-cores (#4193). Two-tier hybrid CPUs
+/// (P + E sharing L3) and homogeneous CPUs retain their existing behavior.
+fn spare_cores_for_topology(
+    cores: &[(u8, u64)],
+    caches: &[(u64, u64)],
+    allowed: u64,
+    fast: u64,
+) -> u64 {
+    let mut slow = allowed & !fast;
+    if slow == 0 {
+        return 0;
+    }
+    let mut classes: Vec<u8> = cores.iter().map(|&(class, _)| class).collect();
+    classes.sort_unstable();
+    classes.dedup();
+    if classes.len() >= 3 {
+        let lowest = classes[0];
+        let lp_mask = cores
+            .iter()
+            .filter(|&&(class, _)| class == lowest)
+            .fold(0u64, |all, &(_, mask)| all | mask);
+        slow &= !lp_mask;
+    }
+    let l3_backed = caches
+        .iter()
+        .filter(|&&(size, _)| size > 0)
+        .fold(0u64, |all, &(_, mask)| all | mask);
+    if l3_backed != 0 {
+        slow &= l3_backed;
+    }
     if slow.count_ones() >= 4 && (allowed & fast).count_ones() >= 4 { slow } else { 0 }
 }
 
@@ -412,7 +458,8 @@ fn chosen() -> Placement {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return Placement::default();
     }
-    let Some((better, fast)) = better(&cores) else {
+    let caches = l3_caches();
+    let Some((better, fast)) = better(&cores, &caches) else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return Placement::default();
     };
@@ -429,7 +476,7 @@ fn chosen() -> Placement {
         );
         return selected;
     };
-    BACKGROUND_MASK.store(spare_cores(allowed as u64, fast), Relaxed);
+    BACKGROUND_MASK.store(spare_cores_for_topology(&cores, &caches, allowed as u64, fast), Relaxed);
     larp_gpu::list::set_stream_topology(physical, background_ecores_count());
     tracing::info!(
         bound = listed(wanted as u64),
@@ -619,6 +666,15 @@ pub fn title_thread() {
     bind(current_thread(), Side::Title);
 }
 
+/// Called before DLL attach and TLS callbacks. Layer workers that only run
+/// title callbacks share the placement above, but keep their own wake boosts.
+pub fn title_main_thread() {
+    title_thread();
+    if priority_boost() == PriorityBoost::Title {
+        track_title_thread(current_thread());
+    }
+}
+
 /// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
 #[cfg(target_arch = "x86_64")]
 const FTZ_DAZ: u32 = 0x8000 | 0x0040;
@@ -677,6 +733,11 @@ extern "system" fn title_start(start: *mut c_void) -> u32 {
         ensure_title_audio(priority, register_pro_audio);
     }
     let result = start(parameter);
+    if priority_boost() == PriorityBoost::Title {
+        // SAFETY: this ID cannot be reused while this thread is running.
+        let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        TITLE_BOOST.lock().unwrap_or_else(|e| e.into_inner()).threads.remove(&id);
+    }
     if TITLE_ATTEMPTED.get() {
         drop(TITLE_AUDIO.take());
     }
@@ -731,15 +792,21 @@ pub extern "system" fn CreateThread(
         (start, parameter, None)
     };
     let bind_before_start = bound_to().is_some();
-    let host_flags = if bind_before_start { flags | CREATE_SUSPENDED } else { flags };
+    let track = priority_boost() == PriorityBoost::Title;
+    let host_flags = if bind_before_start || track { flags | CREATE_SUSPENDED } else { flags };
     let thread = create(attributes, stack, start, parameter, host_flags, id);
     if thread.is_null() {
         if let Some(wrapped) = wrapped {
             // SAFETY: Windows did not create a thread to take ownership.
             drop(unsafe { Box::from_raw(wrapped) });
         }
-    } else if bind_before_start {
-        bind(thread, Side::Title);
+    } else if bind_before_start || track {
+        if bind_before_start {
+            bind(thread, Side::Title);
+        }
+        if track {
+            track_title_thread(thread);
+        }
         if flags & CREATE_SUSPENDED == 0 {
             host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
         }
@@ -1036,18 +1103,121 @@ fn set_thread_priority(
     result
 }
 
-/// Keeps Windows wake boosts active when the title tries to disable them.
-pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    let keep = *KEEP.get_or_init(|| {
-        !std::env::var("LARP_PRIORITY_BOOST")
-            .is_ok_and(|value| value.trim() == "0" || value.trim().eq_ignore_ascii_case("allow"))
-    });
-    if keep && disable != 0 {
-        tracing::debug!("priority boost: kept Windows wake boosts enabled");
-        return 1;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PriorityBoost {
+    Keep,
+    Allow,
+    Title,
+}
+
+fn parse_priority_boost(value: Option<&str>) -> PriorityBoost {
+    let value = value.unwrap_or_default().trim();
+    if value.eq_ignore_ascii_case("title") {
+        PriorityBoost::Title
+    } else if value == "0" || value.eq_ignore_ascii_case("allow") {
+        PriorityBoost::Allow
+    } else {
+        PriorityBoost::Keep
     }
-    host!("kernel32.dll", "SetProcessPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32)(process, disable)
+}
+
+fn priority_boost() -> PriorityBoost {
+    static MODE: OnceLock<PriorityBoost> = OnceLock::new();
+    *MODE.get_or_init(|| parse_priority_boost(std::env::var("LARP_PRIORITY_BOOST").ok().as_deref()))
+}
+
+// Serialize registration and Windows writes so a racing creation cannot
+// miss a change or overwrite a newer request. None leaves initial boosts alone.
+struct TitleBoost {
+    disable: Option<bool>,
+    threads: BTreeMap<u32, OwnedHandle>,
+}
+
+static TITLE_BOOST: Mutex<TitleBoost> = Mutex::new(TitleBoost { disable: None, threads: BTreeMap::new() });
+
+impl TitleBoost {
+    fn prune(&mut self) {
+        use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        // ExitThread and termination can bypass title_start's normal return.
+        // SAFETY: the registry owns each handle throughout the zero-time wait.
+        self.threads.retain(|_, thread| unsafe { WaitForSingleObject(thread.as_raw_handle(), 0) == WAIT_TIMEOUT });
+    }
+}
+
+fn apply_title_boost(thread: *mut c_void, disable: bool) -> std::io::Result<()> {
+    use windows_sys::Win32::System::Threading::SetThreadPriorityBoost;
+    // SAFETY: a live borrowed handle during registration or an owned duplicate
+    // protected by TITLE_BOOST. Windows never takes ownership.
+    if unsafe { SetThreadPriorityBoost(thread, i32::from(disable)) } == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn track_title_thread(thread: *mut c_void) {
+    use windows_sys::Win32::System::Threading::GetThreadId;
+    // SAFETY: either our own pseudo-handle or a newly created suspended
+    // thread, before the caller can close its handle. Only keep a duplicate.
+    let borrowed = unsafe { BorrowedHandle::borrow_raw(thread) };
+    let owned = borrowed.try_clone_to_owned();
+    let mut state = TITLE_BOOST.lock().unwrap_or_else(|e| e.into_inner());
+    state.prune();
+    let update = state.disable.map(|disable| apply_title_boost(thread, disable));
+    let tracked = owned.map(|owned| {
+        // SAFETY: the duplicate is valid and refers to this same thread.
+        let id = unsafe { GetThreadId(owned.as_raw_handle()) };
+        state.threads.insert(id, owned);
+    });
+    drop(state);
+    if let Some(Err(error)) = update {
+        tracing::warn!(%error, "priority boost: title thread update failed");
+    }
+    if let Err(error) = tracked {
+        tracing::warn!(%error, "priority boost: could not track title thread");
+    }
+}
+
+/// Keep the process policy intact in title mode, including on re-enable.
+pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
+    match priority_boost() {
+        PriorityBoost::Title => {
+            let mut state = TITLE_BOOST.lock().unwrap_or_else(|e| e.into_inner());
+            state.disable = Some(disable != 0);
+            state.prune();
+            let count = state.threads.len();
+            let mut errors = Vec::new();
+            for thread in state.threads.values() {
+                if let Err(error) = apply_title_boost(thread.as_raw_handle(), disable != 0) {
+                    errors.push(error);
+                }
+            }
+            drop(state);
+            if disable != 0 && count > errors.len() {
+                static LOGGED: OnceLock<()> = OnceLock::new();
+                LOGGED.get_or_init(|| {
+                    tracing::info!(
+                        threads = count,
+                        failed = errors.len(),
+                        "priority boost: disabled wake boosts on title threads only (LARP_PRIORITY_BOOST=title)"
+                    )
+                });
+            }
+            for error in errors {
+                tracing::warn!(%error, "priority boost: title thread update failed");
+            }
+            1
+        }
+        PriorityBoost::Keep if disable != 0 => {
+            tracing::debug!("priority boost: kept Windows wake boosts enabled");
+            1
+        }
+        _ => {
+            host!("kernel32.dll", "SetProcessPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32)(process, disable)
+        }
+    }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -1260,6 +1430,153 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn priority_boost_modes_preserve_keep_and_allow() {
+        use super::{PriorityBoost, parse_priority_boost};
+        for value in [None, Some("1"), Some(" keep "), Some(" OFF "), Some(""), Some("unknown")] {
+            assert_eq!(parse_priority_boost(value), PriorityBoost::Keep);
+        }
+        for value in ["0", "allow"] {
+            assert_eq!(parse_priority_boost(Some(value)), PriorityBoost::Allow);
+        }
+        assert_eq!(parse_priority_boost(Some(" Title ")), PriorityBoost::Title);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wake_boost_requests_reach_only_the_selected_threads() {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, GetExitCodeThread, GetProcessPriorityBoost, GetThreadPriorityBoost,
+            ResumeThread, SetProcessPriorityBoost, WaitForSingleObject,
+        };
+
+        // Isolate the cached mode and real process-wide policy from other tests.
+        let Ok(mode) = std::env::var("VODKA_TEST_PRIORITY_BOOST") else {
+            for value in ["default", "off", "0", "title"] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.args(["--exact", std::thread::current().name().unwrap()])
+                    .env("VODKA_TEST_PRIORITY_BOOST", value)
+                    .env("LARP_CORES", "free")
+                    .env_remove("LARP_PRIORITY_BOOST");
+                if value != "default" {
+                    child.env("LARP_PRIORITY_BOOST", value);
+                }
+                let output = child.output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed;"),
+                    "{value}: {stdout}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+
+        fn disabled(thread: *mut std::ffi::c_void) -> bool {
+            let mut value = 0;
+            // SAFETY: the test keeps the queried thread handle valid.
+            assert_ne!(unsafe { GetThreadPriorityBoost(thread, &mut value) }, 0);
+            value != 0
+        }
+
+        extern "system" fn entry(_: *mut std::ffi::c_void) -> u32 {
+            let mut value = 0;
+            // SAFETY: our own thread and a writable result.
+            if unsafe { GetThreadPriorityBoost(super::current_thread(), &mut value) } == 0 {
+                return 2;
+            }
+            u32::from(value != 0)
+        }
+
+        fn worker(flags: u32) -> OwnedHandle {
+            let thread = super::CreateThread(null(), 0, entry as *const _, null_mut(), flags, null_mut());
+            assert!(!thread.is_null());
+            // SAFETY: the successful creation transfers a fresh handle to us.
+            unsafe { OwnedHandle::from_raw_handle(thread) }
+        }
+
+        fn join(thread: OwnedHandle, expected: bool) {
+            let mut result = 0;
+            // SAFETY: we own the handle until the query completes.
+            unsafe {
+                assert_eq!(WaitForSingleObject(thread.as_raw_handle(), 5000), WAIT_OBJECT_0);
+                assert_ne!(GetExitCodeThread(thread.as_raw_handle(), &mut result), 0);
+            }
+            assert_eq!(result, u32::from(expected));
+        }
+
+        // SAFETY: establish a known baseline in this disposable child only.
+        let process = unsafe { GetCurrentProcess() };
+        assert_ne!(unsafe { SetProcessPriorityBoost(process, 0) }, 0);
+        let process_disabled = || {
+            let mut value = 0;
+            // SAFETY: this process and a writable result.
+            assert_ne!(unsafe { GetProcessPriorityBoost(process, &mut value) }, 0);
+            value != 0
+        };
+        super::title_main_thread();
+        let early = worker(super::CREATE_SUSPENDED);
+        assert!(!disabled(early.as_raw_handle()));
+        // Close the title's original handle before the hook runs.
+        let retained = early.try_clone().unwrap();
+        drop(early);
+        assert_ne!(super::SetProcessPriorityBoost(process, 1), 0);
+        assert_eq!(process_disabled(), mode == "0");
+        if mode != "0" {
+            let title = mode == "title";
+            assert_eq!(disabled(super::current_thread()), title);
+            assert_eq!(disabled(retained.as_raw_handle()), title);
+            join(worker(0), title);
+            std::thread::spawn(|| {
+                super::title_thread();
+                assert!(!disabled(super::current_thread()));
+            }).join().unwrap();
+        }
+        let late = worker(super::CREATE_SUSPENDED);
+        if mode == "title" {
+            assert!(disabled(late.as_raw_handle()));
+        }
+        assert_ne!(super::SetProcessPriorityBoost(process, 0), 0);
+        assert!(!process_disabled());
+        assert!(!disabled(super::current_thread()));
+        for thread in [retained, late] {
+            assert!(!disabled(thread.as_raw_handle()));
+            // SAFETY: the test owns this suspended thread's handle.
+            assert_eq!(unsafe { ResumeThread(thread.as_raw_handle()) }, 1);
+            join(thread, false);
+        }
+        join(worker(0), false);
+        if mode == "title" {
+            // ExitThread bypasses title_start's normal deregistration. The
+            // next creation must prune its signalled handle, even without
+            // another process policy request.
+            extern "system" fn exit_early(_: *mut std::ffi::c_void) -> u32 {
+                // SAFETY: exit only this disposable worker, with no live guards.
+                unsafe { windows_sys::Win32::System::Threading::ExitThread(0) }
+            }
+            let thread = super::CreateThread(null(), 0, exit_early as *const _, null_mut(), 0, null_mut());
+            assert!(!thread.is_null());
+            // SAFETY: the successful creation transfers a fresh handle to us.
+            join(unsafe { OwnedHandle::from_raw_handle(thread) }, false);
+            assert_eq!(super::TITLE_BOOST.lock().unwrap().threads.len(), 2);
+            join(worker(0), false);
+            assert_eq!(super::TITLE_BOOST.lock().unwrap().threads.len(), 1);
+
+            // A host policy change must survive the title's re-enable request.
+            // SAFETY: this test runs alone in a disposable child process.
+            assert_ne!(unsafe { SetProcessPriorityBoost(process, 1) }, 0);
+            assert_ne!(super::SetProcessPriorityBoost(process, 0), 0);
+            assert!(process_disabled());
+            assert!(!disabled(super::current_thread()));
+        }
+        let state = super::TITLE_BOOST.lock().unwrap();
+        assert_eq!(state.disable, (mode == "title").then_some(false));
+        assert_eq!(state.threads.len(), usize::from(mode == "title"));
+    }
+
+    #[test]
     fn recording_priority_and_audio_mmcss_require_explicit_opt_in() {
         for value in [None, Some("0"), Some("off"), Some("false"), Some("other")] {
             assert!(!super::priority_opt_in(value));
@@ -1338,6 +1655,72 @@ pub(crate) mod tests {
         assert_eq!(super::spare_cores(0x7fff, 0x0fff), 0);
         assert_eq!(super::spare_cores(0xffff, 0xffff), 0);
         assert_eq!(super::spare_cores(0xf001, 0x0fff), 0);
+    }
+
+    #[test]
+    fn three_tier_hybrid_excludes_soc_lp_ecores_from_background_mask() {
+        // Synthetic Intel Core Ultra (Meteor Lake / Arrow Lake) 6P (SMT=12) + 8E + 2 LP-E:
+        // P-cores: bits 0..12 (class 2), Compute E-cores: bits 12..20 (class 1),
+        // SoC LP E-cores: bits 20..22 (class 0, no L3).
+        let mut cores = Vec::new();
+        for p in 0..6u32 {
+            cores.push((2u8, 0b11u64 << (p * 2)));
+        }
+        for e in 0..8u32 {
+            cores.push((1u8, 1u64 << (12 + e)));
+        }
+        for lp in 0..2u32 {
+            cores.push((0u8, 1u64 << (20 + lp)));
+        }
+        let p_mask = (1u64 << 12) - 1;
+        let compute_e_mask = ((1u64 << 8) - 1) << 12;
+        let lp_e_mask = ((1u64 << 2) - 1) << 20;
+        let all = p_mask | compute_e_mask | lp_e_mask;
+        let l3 = [(24 * 1024 * 1024, p_mask | compute_e_mask)];
+
+        let fast = super::fastest_mask(&cores).unwrap();
+        assert_eq!(fast, p_mask);
+        // With L3 topology present: LP E-cores are excluded, Compute E-cores remain.
+        assert_eq!(super::spare_cores_for_topology(&cores, &l3, all, fast), compute_e_mask);
+        // Even if cache data is absent, 3 distinct EfficiencyClass tiers exclude class 0 LP E-cores.
+        assert_eq!(super::spare_cores_for_topology(&cores, &[], all, fast), compute_e_mask);
+        // Even if the OS reports only 2 efficiency classes (E and LP-E both class 0),
+        // L3-less LP E-cores are still excluded by the L3 cache mask.
+        let two_class_cores: Vec<(u8, u64)> = cores
+            .iter()
+            .map(|&(class, mask)| (if class == 2 { 1 } else { 0 }, mask))
+            .collect();
+        assert_eq!(
+            super::spare_cores_for_topology(&two_class_cores, &l3, all, fast),
+            compute_e_mask
+        );
+    }
+
+    #[test]
+    fn two_tier_hybrid_and_homogeneous_topologies_are_unchanged() {
+        // Synthetic 8P (SMT=16) + 8E (2-tier, e.g. Core i7-14700K / i9-13900K):
+        // P-cores: bits 0..16 (class 1), E-cores: bits 16..24 (class 0), shared L3.
+        let mut cores = Vec::new();
+        for p in 0..8u32 {
+            cores.push((1u8, 0b11u64 << (p * 2)));
+        }
+        for e in 0..8u32 {
+            cores.push((0u8, 1u64 << (16 + e)));
+        }
+        let p_mask = (1u64 << 16) - 1;
+        let e_mask = ((1u64 << 8) - 1) << 16;
+        let all = p_mask | e_mask;
+        let l3 = [(30 * 1024 * 1024, all)];
+        let fast = super::fastest_mask(&cores).unwrap();
+        assert_eq!(fast, p_mask);
+        assert_eq!(super::spare_cores_for_topology(&cores, &l3, all, fast), e_mask);
+        assert_eq!(super::spare_cores_for_topology(&cores, &[], all, fast), e_mask);
+
+        // Homogeneous 8-core (16-thread) CPU: no slow cores -> 0.
+        let homogeneous: Vec<(u8, u64)> = (0..8u32).map(|c| (0u8, 0b11u64 << (c * 2))).collect();
+        let homo_all = (1u64 << 16) - 1;
+        let homo_fast = super::fastest_mask(&homogeneous).unwrap();
+        assert_eq!(super::spare_cores_for_topology(&homogeneous, &[(32 * 1024 * 1024, homo_all)], homo_all, homo_fast), 0);
     }
 
     #[test]

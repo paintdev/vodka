@@ -134,9 +134,13 @@ fn adapter_facts(
 }
 
 #[cfg(windows)]
-pub(crate) fn facts() -> Facts {
+pub(crate) fn facts(runner: Option<&Path>) -> Facts {
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let fit = |card: &super::hardware::Adapter| super::dxr::host_fit((card.luid.LowPart, card.luid.HighPart));
+    // The game's own D3D12 runtime decides what its host device can do.
+    let agility = runner.and_then(super::dxr::agility_dir);
+    let fit = |card: &super::hardware::Adapter| {
+        super::dxr::host_fit((card.luid.LowPart, card.luid.HighPart), agility.as_deref())
+    };
     let mut facts = adapter_facts(super::hardware::adapters(), fit, live_hags);
     // SAFETY: GlobalMemoryStatusEx fills the sized memory structure.
     unsafe {
@@ -148,6 +152,7 @@ pub(crate) fn facts() -> Facts {
             facts.ram_gb = memory.ullTotalPhys as f64 / (1u64 << 30) as f64;
         }
     }
+    facts.memory_layout = crate::memory::layout(crate::memory::detect());
     facts
 }
 
@@ -499,10 +504,9 @@ const REMAPPERS: &[(&str, &str)] = &[
     ("joytokey.exe", "JoyToKey"),
     ("antimicrox.exe", "AntiMicroX"),
 ];
-const OVERLAYS: &[(&str, &str)] = &[
-    ("rtss.exe", "RivaTuner Statistics Server"),
-    ("msiafterburner.exe", "MSI Afterburner"),
-];
+/// MSI Afterburner draws its on-screen display through RivaTuner Statistics
+/// Server, so Afterburner alone (overclocking, fan curves) hooks nothing.
+const OVERLAYS: &[(&str, &str)] = &[("rtss.exe", "RivaTuner Statistics Server")];
 
 pub(crate) fn running(list: &[(&str, &'static str)], procs: &[String]) -> Vec<&'static str> {
     let mut found: Vec<&'static str> = list
@@ -595,6 +599,28 @@ pub(crate) fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
     Check::new("memory", title, status, notes.join(" "))
 }
 
+pub(crate) fn check_memory_channels(facts: &Facts) -> Option<Check> {
+    use crate::memory::ChannelLayout;
+    let title = "Memory channels";
+    match facts.memory_layout {
+        ChannelLayout::Single => Some(Check::new(
+            "ramchannels",
+            title,
+            Status::Warn,
+            "Single-channel RAM detected (1 socketed module). Dual-channel RAM significantly improves CPU performance and reduces frame-time stutter.",
+        )),
+        ChannelLayout::SameChannel(channel) => Some(Check::new(
+            "ramchannels",
+            title,
+            Status::Warn,
+            format!(
+                "All installed RAM modules are on channel {channel} (single-channel mode). Move one module to another channel slot for dual-channel bandwidth."
+            ),
+        )),
+        ChannelLayout::Multi { .. } | ChannelLayout::Unknown => None,
+    }
+}
+
 /// DXR readiness of the card shown here, with the runner's NVIDIA driver
 /// profile where there is one. Read-only: nothing is created beyond one
 /// D3D12 device for the feature query, and no driver setting is written.
@@ -603,7 +629,8 @@ pub(crate) fn check_dxr(facts: &Facts, exe: Option<&Path>) -> Option<Check> {
     if facts.gpu.is_empty() {
         return None;
     }
-    let tier = host_tier(facts, super::dxr::query_tier);
+    let agility = exe.and_then(super::dxr::agility_dir);
+    let tier = host_tier(facts, |luid| super::dxr::query_tier(luid, agility.as_deref()));
     let text = exe.and_then(Path::to_str);
     let drs = match (facts.vendor, exe) {
         (0x10de, Some(exe)) => super::dxr::read(exe),
@@ -632,7 +659,7 @@ pub(crate) fn check_dxr(facts: &Facts, exe: Option<&Path>) -> Option<Check> {
 
 /// Every check, for the launcher's config and the settings it read.
 pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) -> Vec<Check> {
-    let facts = facts();
+    let facts = facts(setup_runner(&config.paths.larp_exe).ok());
     let procs = processes();
     let mut checks = vec![check_gpu(&facts)];
     checks.extend(check_driver(&facts));
@@ -653,6 +680,7 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
     checks.push(check_controllers(&procs));
     checks.extend(check_overlays(&procs));
     checks.push(check_memory(&facts, &config.paths.cache_dir));
+    checks.extend(check_memory_channels(&facts));
     checks
 }
 

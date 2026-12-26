@@ -75,7 +75,8 @@ matches_hash() {
 # HadesX23 (VODKA #1103) recommends GE-Proton 11-16 or newer. Compare
 # versions across all Steam installs before choosing a fallback.
 find_proton() {
-    local steam candidate name major minor best_major=-1 best_minor=-1
+    local steam candidate name rest major minor patch
+    local best_major=-1 best_minor=-1 best_patch=-1
     local best='' experimental='' unversioned=''
     if [[ -n ${PROTONPATH:-} ]]; then
         [[ -f $PROTONPATH/proton && -x $PROTONPATH/proton ]] ||
@@ -91,10 +92,16 @@ find_proton() {
             if [[ $name =~ ^GE-Proton([0-9]+)-([0-9]+)($|[-.]) ]]; then
                 major=$((10#${BASH_REMATCH[1]}))
                 minor=$((10#${BASH_REMATCH[2]}))
-                if ((major > best_major || (major == best_major && minor > best_minor))); then
+                patch=0
+                rest=${name#GE-Proton"${BASH_REMATCH[1]}"-"${BASH_REMATCH[2]}"}
+                if [[ $rest =~ ^[-.]([0-9]+)($|[-.]) ]]; then
+                    patch=$((10#${BASH_REMATCH[1]}))
+                fi
+                if ((major > best_major || (major == best_major && (minor > best_minor || (minor == best_minor && patch > best_patch))))); then
                     best=$candidate
                     best_major=$major
                     best_minor=$minor
+                    best_patch=$patch
                 fi
             elif [[ -z $unversioned ]]; then
                 unversioned=$candidate
@@ -107,12 +114,13 @@ find_proton() {
     done
     if ((best_major > 11 || (best_major == 11 && best_minor >= 16))); then
         linux_path "$best"
-    elif [[ -n $experimental ]]; then
-        linux_path "$experimental"
     elif [[ -n $best || -n $unversioned ]]; then
         candidate=${best:-$unversioned}
-        printf 'VODKA REVIVED: Using %s. Prefer GE-Proton 11-16 or later, or Proton Experimental.\n' "${candidate##*/}" >&2
+        printf 'VODKA REVIVED: Using %s. Prefer GE-Proton 11-16 or later.\n' "${candidate##*/}" >&2
         linux_path "$candidate"
+    elif [[ -n $experimental ]]; then
+        printf 'VODKA: Using Proton - Experimental. If launch hangs, install GE-Proton 11-16 or later or set PROTONPATH.\n' >&2
+        linux_path "$experimental"
     else
         die 'Install GE-Proton or Proton Experimental and set PROTONPATH to its directory.'
     fi

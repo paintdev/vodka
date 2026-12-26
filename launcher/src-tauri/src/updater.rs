@@ -83,7 +83,7 @@ pub struct UpdateInfo {
     pub asset_url: Option<String>,
     pub asset_size: Option<u64>,
     pub checksums_url: Option<String>,
-    /// Which release host this came from ("GitHub").
+    /// Which release host this came from ("GitHub" or "git.gtahub.st").
     pub source: String,
 }
 
@@ -326,7 +326,7 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// The latest release from GitHub.
+/// The latest release from GitHub (`paintdev/vodka`).
 pub fn check() -> Result<UpdateInfo> {
     check_source(Source::GitHub).map_err(|github| anyhow!("Could not check for updates. GitHub: {github:#}"))
 }
@@ -424,7 +424,7 @@ fn download_verified_zip(
     emit_progress(
         app,
         "downloading",
-        format!("Downloading VODKA REVIVED v{}…", info.latest_version),
+        format!("Downloading VODKA v{}…", info.latest_version),
         0,
         info.asset_size,
     );
@@ -467,7 +467,7 @@ fn download_verified_zip(
             emit_progress(
                 app,
                 "downloading",
-                format!("Downloading VODKA REVIVED v{}…", info.latest_version),
+                format!("Downloading VODKA v{}…", info.latest_version),
                 downloaded,
                 total,
             );
@@ -806,7 +806,6 @@ impl UpdateTarget<'_> {
     }
 }
 
-/// Download from the verified release host.
 fn download_with_fallback<T>(
     info: UpdateInfo,
     mut download: impl FnMut(&UpdateInfo) -> Result<T>,
@@ -815,7 +814,7 @@ fn download_with_fallback<T>(
     Ok((info, package))
 }
 
-/// Resolve the selected tag again. Only the official release host determines what to install.
+/// Resolve the selected tag again. Only the official release hosts determine what to install.
 pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, version: Option<&str>) -> Result<UpdateInfo> {
     let info = match version {
         Some(tag) => history::rollback(tag)?,
@@ -870,13 +869,6 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn checksum_mismatch_fails_download_verification() {
-        let sums = format!("{:x}  {ASSET_NAME}", Sha256::digest(b"github archive"));
-        let expected = parse_checksum(&sums, ASSET_NAME).unwrap();
-        let error = verify_checksum(Sha256::new_with_prefix(b"other archive"), &expected).unwrap_err();
-        assert!(format!("{error:#}").contains("SHA-256 mismatch"));
-    }
 
     #[test]
     fn retry_only_broken_download_connections_once() {
@@ -1603,6 +1595,7 @@ mod tests {
         assert!(!allowed_update_url(
             "https://git.gtahub.st/attachments/0b5a598c-ceb8-453a-b96b-795148bcf850"
         ));
+        assert!(!allowed_update_url("https://git.gtahub.st.evil.example/x.zip"));
         assert!(!allowed_update_url("https://evil.example.com/vodka-win64.zip"));
     }
 

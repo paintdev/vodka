@@ -959,7 +959,7 @@ mod tests {
 
     #[test]
     fn another_runners_outstanding_restore_point_is_never_replaced() {
-        const OLD: &str = r"E:\Old VODKA\vodka.exe";
+        const OLD: &str = r"E:\Old VODKA REVIVED\vodka.exe";
         let old = DxrBackup {
             version: 1,
             operation: "old".into(),
@@ -1060,7 +1060,7 @@ mod tests {
             assert!(!backup.restored(EXE, &unread()));
         }
         // A repair for this runner is refused while the old point's owner is unread.
-        const OLD: &str = r"E:\Old VODKA\vodka.exe";
+        const OLD: &str = r"E:\Old VODKA REVIVED\vodka.exe";
         let mut store = Mock::new(Some(0), 1);
         store.others.push((OLD.into(), unread()));
         let old = DxrBackup { exe: OLD.into(), ..backup(Prior::Inherited) };

@@ -901,7 +901,7 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>, batch: &InstallBa
         // connecting and each stalled read; `deadline` bounds the whole transfer.
         .connect_timeout(Duration::from_secs(if automatic { 5 } else { 15 }))
         .read_timeout(Duration::from_secs(if automatic { 45 } else { 900 }))
-        .user_agent("VODKA-REVIVED-Launcher/0.8.2")
+        .user_agent(format!("VODKA-REVIVED-Launcher/{}", crate::updater::CURRENT_VERSION))
         .build()?;
     if let Some(id) = id {
         let package = lookup(id)?;

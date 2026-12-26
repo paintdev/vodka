@@ -368,6 +368,27 @@ pub struct RangeAllocator {
     pub head_b: usize,
 }
 
+/// The reflections' two tile lists, for each of the title's three kinds of
+/// reflecting surface: one lists tiles by half-size texel, the other by
+/// pixel.
+#[derive(Debug, Clone, Copy)]
+pub struct ReflectionTiles {
+    /// The frame reset's callback that makes the reflections' textures and
+    /// buffers for the current quality level, each from the object its slot
+    /// holds. Traced at the screen's size (global illumination at ultra) the
+    /// reflections need one list, and the second slot gets the first's
+    /// buffer and view.
+    pub setup: Function,
+    /// Offsets in the image of the first list's slots and the second's: the
+    /// buffers, then their views.
+    pub slots: [(usize, usize); 2],
+}
+
+impl ReflectionTiles {
+    /// The kinds of surface, a pointer each in every set of slots.
+    pub const KINDS: usize = 3;
+}
+
 /// The title's pick of its upscaler (`LARP_UPSCALER`, `larp_gpu::dlss`).
 #[derive(Debug, Clone, Copy)]
 pub struct UpscalerMode {
@@ -734,6 +755,13 @@ pub struct SettingsManager {
     /// block otherwise. The title's menu pages change a setting so: a copy
     /// of the current block, the field changed, this call.
     pub set_slot: usize,
+    // Ported from vodka-rdna 1.5.0-pre.4 (GPL-3.0-or-later).
+    /// `world_lod_init()`: sets the world's LOD scale global to 1.0 during
+    /// world loads, independently of the settings manager.
+    pub lod_init: Function,
+    /// Offset in the image of the world's LOD scale global (`f32`) that
+    /// `lod_init` resets to 1.0 on world load.
+    pub world_lod: usize,
 }
 
 /// The streaming pager's entry points, which the layer's allocator
@@ -1279,6 +1307,9 @@ pub struct Hooks {
     /// of the free list besides the pool's init and its alloc; its callers
     /// reach it through a jump and a tail call.
     pub view_pool_free: Option<Function>,
+    /// The reflections' tile lists, which stay one buffer after the level
+    /// that shares them.
+    pub reflection_tiles: Option<ReflectionTiles>,
     /// `tex_stream_band_from_thresholds(d2, thresholds, n, scale) -> band`
     /// (xmm0, rdx, r8d, xmm3; the band in eax): the first `i` below `n`
     /// with `thresholds[i] > d2 * scale` (an unordered compare is not
@@ -1764,6 +1795,11 @@ const HOOKS: &[Hooks] = &[Hooks {
         entry: &[0x48, 0x89, 0xC8, 0x48, 0x2B, 0x05, 0x5E, 0x6F, 0x63, 0x02],
         rip_relative: &[6],
     }),
+    reflection_tiles: Some(ReflectionTiles {
+        // push rbp, r15, r14, r13.
+        setup: Function { rva: 0x1EE_A9E0, entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        slots: [(0x876_E680, 0x876_E640), (0x876_E6A0, 0x876_E660)],
+    }),
     // test r8d, r8d; jz short (compared only: the function is replaced, not
     // run).
     stream_band: Some(Function { rva: 0x4F5_0520, entry: &[0x45, 0x85, 0xC0, 0x74, 0x2C], rip_relative: &[] }),
@@ -1782,6 +1818,13 @@ const HOOKS: &[Hooks] = &[Hooks {
         pending_flag_at: 0x2488,
         restart_flag_at: 0x248B,
         set_slot: 0x40,
+        lod_init: Function {
+            rva: 0x1DF_5040,
+            // sub rsp, 28h; vbroadcastss xmm0, dword ptr [rip+disp32].
+            entry: &[0x48, 0x83, 0xEC, 0x28, 0xC4, 0xE2, 0x79, 0x18, 0x05, 0x8B, 0x1E, 0x1D, 0x04],
+            rip_relative: &[9],
+        },
+        world_lod: 0x0A15_E200,
     }),
     copy_back: Some(CopyBack {
         // push rsi, rdi, rbx; sub rsp, 20h.
@@ -2579,5 +2622,14 @@ mod tests {
         assert_eq!(r.watermark, r.capacity + 0x12);
         assert_eq!(r.head_a, r.capacity + 0x14);
         assert_eq!(r.head_b, r.capacity + 0x16);
+    }
+
+    #[test]
+    fn settings_lod_init_entry_and_world_lod_match_retail() {
+        let s = retail().settings.expect("1.0.2.1 settings entry");
+        assert_eq!(s.lod_init.rva, 0x1DF_5040);
+        assert_eq!(s.lod_init.entry.len(), 13);
+        assert_eq!(s.lod_init.rip_relative, &[9]);
+        assert_eq!(s.world_lod, 0x0A15_E200);
     }
 }

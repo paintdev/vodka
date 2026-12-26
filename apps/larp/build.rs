@@ -38,6 +38,7 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
     }
     replacements();
+    rdna_builtins();
     build_id();
 }
 
@@ -248,4 +249,117 @@ fn replacements() {
     compile_pending(jobs, &mut failed);
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
     stage_replacements(&out, &built);
+}
+
+/// AMD-only strand-physics compute shaders built into the binary (`src/guarded.rs`),
+/// ported from `VGLALALA/vodka-rdna` (GPL-3.0-or-later).
+const STRAND_SIM: [&str; 4] = [
+    "4115dd63f99a09d7",
+    "1ea7e2dbf731c8dc",
+    "4a05640ec16718ad",
+    "889d32cc4e668148",
+];
+
+/// AMD-only RDNA-optimized replacement shaders built into the binary (`src/guarded.rs`),
+/// ported from `VGLALALA/vodka-rdna` (GPL-3.0-or-later).
+const RDNA_OPT: [(&str, &str); 1] = [
+    ("456f02b52910aabc", "pixel"),
+];
+
+fn compile_with_includes(
+    dxc: &Path,
+    from: &Path,
+    to: &Path,
+    profile: &str,
+    includes: &[&Path],
+) -> Result<(), String> {
+    let part = to.with_extension("dxil.part");
+    let mut cmd = Command::new(dxc);
+    cmd.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"]);
+    for dir in includes {
+        cmd.arg("-I").arg(dir);
+    }
+    let run = cmd
+        .arg(from)
+        .arg("-Fo")
+        .arg(&part)
+        .output()
+        .map_err(|e| format!("dxc ({}) did not start: {e}; name the compiler in DXC", dxc.display()))?;
+    if !run.status.success() {
+        return Err(format!("{}:\n{}", from.display(), String::from_utf8_lossy(&run.stderr)));
+    }
+    std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
+}
+
+/// Compiles [`STRAND_SIM`] and [`RDNA_OPT`] from `shaders/rdna/` into `OUT_DIR`
+/// and writes `OUT_DIR/rdna_builtins.rs`. Kept separate from `shaders/replace/`
+/// so the shipped replacement pack and its SHA-256 manifest remain untouched.
+fn rdna_builtins() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
+    let shaders = repo.join("shaders");
+    let sources = shaders.join("rdna");
+    let replace = shaders.join("replace");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR")).join("rdna-builtins");
+    std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    println!("cargo:rerun-if-changed={}", sources.display());
+    let mut include = None;
+    newest_include(&shaders, &mut include);
+    let all: Vec<(&str, &str)> = STRAND_SIM
+        .iter()
+        .map(|&hash| (hash, "compute"))
+        .chain(RDNA_OPT.iter().copied())
+        .collect();
+    let pending: Vec<_> = all
+        .iter()
+        .filter_map(|&(hash, stage)| {
+            let from = sources.join(format!("{hash}.{stage}.hlsl"));
+            let to = out.join(format!("{hash}.{stage}.dxil"));
+            let fresh = modified(&to).is_some_and(|made| Some(made) >= modified(&from) && Some(made) >= include);
+            if fresh {
+                None
+            } else {
+                let target = profile(&format!("{hash}.{stage}")).expect("known built-in shader stage");
+                Some((from, to, target))
+            }
+        })
+        .collect();
+    if !pending.is_empty() {
+        let compiler = dxc();
+        let workers = std::env::var("NUM_JOBS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, 4)
+            .min(pending.len());
+        let queue = std::sync::Mutex::new(pending.into_iter());
+        let includes = [sources.as_path(), replace.as_path()];
+        let worker = || {
+            std::iter::from_fn(|| queue.lock().unwrap().next())
+                .filter_map(|(from, to, target)| compile_with_includes(&compiler, &from, &to, target, &includes).err())
+                .collect::<Vec<_>>()
+        };
+        let mut failed = Vec::new();
+        std::thread::scope(|scope| {
+            let others: Vec<_> = (1..workers).map(|_| scope.spawn(worker)).collect();
+            failed.extend(worker());
+            for handle in others {
+                failed.extend(handle.join().unwrap());
+            }
+        });
+        failed.sort_unstable();
+        assert!(failed.is_empty(), "RDNA built-in shaders:\n{}", failed.join("\n"));
+    }
+    let mut table = String::from("const STRAND_SIM: &[(&str, &[u8], &str)] = &[\n");
+    for hash in STRAND_SIM {
+        let dxil = out.join(format!("{hash}.compute.dxil"));
+        table += &format!("    (\"{hash}.compute\", include_bytes!({dxil:?}), \"\"),\n");
+    }
+    table += "];\nconst RDNA_OPT: &[(&str, &[u8], &str)] = &[\n";
+    for (hash, stage) in RDNA_OPT {
+        let dxil = out.join(format!("{hash}.{stage}.dxil"));
+        table += &format!("    (\"{hash}.{stage}\", include_bytes!({dxil:?}), \"\"),\n");
+    }
+    table += "];\n";
+    let table_path = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR")).join("rdna_builtins.rs");
+    std::fs::write(table_path, table).expect("write rdna_builtins.rs");
 }

@@ -25,6 +25,8 @@ pub mod settings;
 // default endpoint refuses it, which otherwise leaves the game silent.
 pub mod spatial_fallback;
 pub mod vehicle;
+// Ported from vodka-rdna (GPL-3.0-or-later): stabilizes water disturber order.
+pub mod water_order;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

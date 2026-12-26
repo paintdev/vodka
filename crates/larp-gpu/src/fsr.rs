@@ -24,7 +24,7 @@
 //! it is handed.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::Interface;
@@ -234,6 +234,113 @@ fn title_version(desc: *const u8) -> Option<u32> {
     None
 }
 
+/// The FSR version asked for (`fsr_version` in `settings.ini`, or
+/// `LARP_FSR_VERSION`): 4, 3 (FSR 3.1), or 0 for the host default
+/// ([`default_major`]). Ported from `VGLALALA/vodka-rdna` (GPL-3.0-or-later).
+static ASKED_VERSION: AtomicU32 = AtomicU32::new(0);
+
+/// Asks for FSR 4 (`Some(4)`), FSR 3.1 (`Some(3)`) or the default (`None`),
+/// from any thread at any time.
+pub fn ask_version(major: Option<u32>) {
+    ASKED_VERSION.store(
+        match major {
+            Some(4) => 4,
+            Some(3) => 3,
+            _ => 0,
+        },
+        Relaxed,
+    );
+}
+
+fn env_major() -> Option<u32> {
+    let raw = std::env::var("LARP_FSR_VERSION").ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "4" | "fsr4" | "4.0" => Some(4),
+        "3" | "3.1" | "fsr3" | "fsr3.1" => Some(3),
+        _ => None,
+    }
+}
+
+/// The default FSR version on this host: FSR 4 on an RX 9000 card (RDNA 4),
+/// FSR 3.1 on an older AMD card (the runtime offers FSR 4 there too, but it
+/// is built for RDNA 4); `None` (the newest the runtime offers) on other GPUs.
+fn default_major() -> Option<u32> {
+    if crate::vendor::is_rdna4() {
+        Some(4)
+    } else if crate::vendor::is_amd() {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+/// The version asked for (`ask_version` / `LARP_FSR_VERSION`), or this host's
+/// default ([`default_major`]).
+fn wanted_major() -> Option<u32> {
+    match ASKED_VERSION.load(Relaxed) {
+        0 => env_major().or_else(default_major),
+        n => Some(n),
+    }
+}
+
+/// Of the upscaler versions the runtime offers (`name` like `3.1.6`), the
+/// newest of the major version `major` (4: `4.x`, 3: `3.1.x`).
+fn pick_version(offered: &[(u64, String)], major: u32) -> Option<(u64, String)> {
+    let prefix = if major >= 4 { "4." } else { "3.1" };
+    offered
+        .iter()
+        .filter(|(_, name)| name.trim().starts_with(prefix))
+        .max_by(|(_, a), (_, b)| version_key(a).cmp(&version_key(b)))
+        .cloned()
+}
+
+/// A version's name as numbers, to order them (`3.1.6` before `3.1.10`).
+fn version_key(name: &str) -> Vec<u32> {
+    name.trim().split('.').map(|part| part.trim().parse().unwrap_or(0)).collect()
+}
+
+/// The provider to pin for the context about to be made: the version asked
+/// for or this host's default, where the runtime offers it; `None` (the
+/// newest it offers) otherwise.
+fn pinned_version() -> Option<(u64, String)> {
+    let major = wanted_major()?;
+    let offered = ffx::versions(ffx::CREATE_UPSCALE);
+    let found = pick_version(&offered, major);
+    let asked = ASKED_VERSION.load(Relaxed) != 0 || env_major().is_some();
+    match &found {
+        Some((_, name)) => tracing::info!(
+            version = %name,
+            by = if asked { "fsr_version" } else { "the card's default" },
+            "FSR: upscaler version picked"
+        ),
+        None => tracing::warn!(
+            major,
+            offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
+            "FSR: the runtime offers no such upscaler version; the newest is taken"
+        ),
+    }
+    found
+}
+
+/// The FSR version option's line for the menu: what is asked for and what
+/// runs.
+pub fn version_status() -> String {
+    let wanted = match wanted_major() {
+        Some(4) => "FSR 4",
+        Some(_) => "FSR 3.1",
+        None => "the newest",
+    };
+    let by = if ASKED_VERSION.load(Relaxed) == 0 && env_major().is_none() {
+        " (the card's default)"
+    } else {
+        ""
+    };
+    match RUNNING.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        Some(running) => format!("Asked: {wanted}{by}; running: FSR {running}."),
+        None => format!("Asked: {wanted}{by}; taken when FSR next upscales."),
+    }
+}
+
 /// The title's `ffxCreateContextDescUpscale` made on the PC runtime: its
 /// flags and sizes, its version description, the host device's backend in
 /// place of its console's, and a message callback of ours (the title gives
@@ -258,8 +365,16 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     }
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
+    let pinned = pinned_version();
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
-    if version.is_some() {
+    let mut override_desc = ffx::OverrideVersion {
+        header: Header::new(ffx::OVERRIDE_VERSION),
+        version_id: pinned.as_ref().map_or(0, |(id, _)| *id),
+    };
+    if pinned.is_some() {
+        override_desc.header.next = if version.is_some() { &mut version_desc.header } else { std::ptr::null_mut() };
+        backend.header.next = &mut override_desc.header;
+    } else if version.is_some() {
         backend.header.next = &mut version_desc.header;
     }
     let mut create = CreateUpscale {
@@ -589,5 +704,17 @@ mod dispatch_tests {
         );
         assert_eq!(result, ffx::OK);
         assert!(moved.is_empty());
+    }
+
+    #[test]
+    fn pick_version_selects_newest_matching_major() {
+        let offered = vec![
+            (1, "3.1.4".to_owned()),
+            (2, "3.1.10".to_owned()),
+            (3, "3.1.6".to_owned()),
+            (4, "4.0.2".to_owned()),
+        ];
+        assert_eq!(super::pick_version(&offered, 3), Some((2, "3.1.10".to_owned())));
+        assert_eq!(super::pick_version(&offered, 4), Some((4, "4.0.2".to_owned())));
     }
 }

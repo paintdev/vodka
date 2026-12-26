@@ -32,7 +32,7 @@ test('auto UI zoom scales cleanly across compact, default, 1080p, 1440p and 4K w
   assert.equal(computeAutoUiZoom(1040, 700, 0), 1)
 })
 
-test('header tries compact text before icons and restores full labels as space returns', () => {
+test('header compacts links when space is tight and restores labels as space returns', () => {
   const fn = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'fitTopBar')
   const classes = new Set()
   let available = 380
@@ -49,7 +49,12 @@ test('header tries compact text before icons and restores full labels as space r
   }
   const app = { app: { querySelector: () => top }, getComputedStyle: () => ({ paddingInlineStart: '5px' }) }
   runInNewContext(launcherScript(fn.getText()), app)
-  for (const [width, expected] of [[380, []], [300, ['compact-links']], [260, ['compact-links', 'icon-links']], [380, []]]) {
+  for (const [width, expected] of [
+    [380, []],
+    [310, ['compact-links']],
+    [260, ['compact-links', 'icon-links']],
+    [380, []],
+  ]) {
     available = width
     app.fitTopBar()
     assert.deepEqual([...classes], expected)

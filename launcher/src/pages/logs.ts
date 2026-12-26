@@ -56,7 +56,7 @@ function refineFailureNotice({ kind, message: raw, startupError, total }: Proces
   const isPagefileOom = /^Windows ran out of virtual memory \/ pagefile/i.test(raw)
   const gpuCode = /^GPU (?:failure|Driver Reset \/ Device Removed) \(0x(887a000[567])\)/i.exec(raw)?.[1]
   const isVramOom = /^Out of VRAM\b/i.test(raw)
-  if (/internal VODKA(?: REVIVED)? error|0xc0000409/i.test(raw) && !isVramOom) {
+  if (/internal VODKA REVIVED error|0xc0000409/i.test(raw) && !isVramOom) {
     return { text: raw, actions: [logs] }
   }
   if (gpuCode) {

@@ -495,13 +495,13 @@ fn combined(
     // Prepare the five extra driving caps once, shared by the combined
     // movies. On a cache hit no font is opened and no movie is redrawn.
     let driving = driving.get_or_init(|| {
-        let bound = super::DRIVING_KEYS.get()?;
+        let bound = super::driving_keys_snapshot()?;
         if !looks.iter().any(|(style, _)| *style == Some(Style::KeyCaps)) {
             return None;
         }
         let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
         super::draw_key_caps(original, &glyph, &|controls| {
-            super::labels_for(Some(bound), controls)
+            super::labels_for(Some(&bound), controls)
         }).ok()
     });
     let (movie, exported) = match with_alternates(base_movie, looks, driving.as_deref()) {

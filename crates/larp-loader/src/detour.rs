@@ -265,7 +265,24 @@ pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), De
 /// may be called there and lives as long as the process; no thread is
 /// executing those bytes (they go in before the title runs).
 pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(), DetourError> {
-    if old[0] != 0xE8 {
+    // SAFETY: forwarded from `call_site`'s safety contract.
+    unsafe { retarget(target, old, 0xE8, hook) }
+}
+
+/// Rewrites the five-byte direct jump `old` at `target` (`E9 rel32`) to reach
+/// `hook`. Ported from `VGLALALA/vodka-rdna` (GPL-3.0-or-later).
+///
+/// # Safety
+/// `target` is a direct jump in mapped code whose bytes are `old`; `hook`
+/// may be reached by it and lives as long as the process; no thread is
+/// executing those bytes (they go in before the title runs).
+pub unsafe fn jmp_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(), DetourError> {
+    // SAFETY: forwarded from `jmp_site`'s safety contract.
+    unsafe { retarget(target, old, 0xE9, hook) }
+}
+
+unsafe fn retarget(target: usize, old: &[u8; 5], opcode: u8, hook: usize) -> Result<(), DetourError> {
+    if old[0] != opcode {
         return Err(DetourError::OtherCode(target));
     }
     // SAFETY: mapped code, by contract.
@@ -273,7 +290,7 @@ pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(),
         return Err(DetourError::OtherCode(target));
     }
     let to = reach(target, hook)?;
-    let mut new = [0xE8u8; 5];
+    let mut new = [opcode; 5];
     new[1..].copy_from_slice(&to.to_le_bytes());
     // SAFETY: as this function's contract.
     unsafe { patch(target, old, &new) }

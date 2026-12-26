@@ -43,7 +43,187 @@ fn amd_model(root: &Path, device: &Path, id: &str) -> Option<String> {
     })
 }
 
+/// Whether an AMD DRM device is an integrated GPU / APU based on safe sysfs
+/// signals (`mem_info_vram_total <= 2 GiB`, APU codenames, or `boot_vga` +
+/// integrated Radeon naming). Discrete Radeon RX cards are never excluded.
+const AMD_IGPU_MAX_VRAM: usize = 2 * 1024 * 1024 * 1024;
+
+fn is_amd_apu_name(name: &str, boot_vga: bool) -> bool {
+    if crate::hardware::architecture(Some(name)).starts_with("rdna") {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    const APU_CODENAMES: &[&str] = &[
+        "granite ridge",
+        "raphael",
+        "phoenix",
+        "rembrandt",
+        "cezanne",
+        "renoir",
+        "strix",
+        "hawk point",
+        "krackan",
+        "vangogh",
+        "van gogh",
+        "barcelo",
+        "lucienne",
+        "picasso",
+        "raven",
+        "mendocino",
+        "yellow carp",
+        "green sardine",
+    ];
+    if APU_CODENAMES.iter().any(|hint| lower.contains(hint)) {
+        return true;
+    }
+    let has_discrete_marker = lower.contains("rx ")
+        || lower.contains("rx") && lower.split("rx").nth(1).is_some_and(|rest| {
+            rest.trim_start().as_bytes().first().is_some_and(u8::is_ascii_digit)
+        })
+        || lower.contains("pro ")
+        || lower.contains("radeon vii")
+        || lower.contains("firepro")
+        || lower.contains("instinct")
+        || lower.contains("fury")
+        || lower.contains("nano");
+    if has_discrete_marker {
+        return false;
+    }
+    const INTEGRATED_NAMES: &[&str] = &[
+        "radeon graphics",
+        "radeon(tm) graphics",
+        "radeon vega",
+        "radeon 610m",
+        "radeon 660m",
+        "radeon 680m",
+        "radeon 740m",
+        "radeon 760m",
+        "radeon 780m",
+        "radeon 840m",
+        "radeon 860m",
+        "radeon 880m",
+        "radeon 890m",
+        "radeon 8050s",
+        "radeon 8060s",
+    ];
+    if INTEGRATED_NAMES.iter().any(|hint| lower.contains(hint)) {
+        return true;
+    }
+    boot_vga && lower.contains("radeon")
+}
+
+fn amd_is_integrated(device: &Path, vram: Option<usize>, model: Option<&str>) -> bool {
+    if vram.is_some_and(|bytes| bytes <= AMD_IGPU_MAX_VRAM) {
+        return true;
+    }
+    let boot_vga = fs::read_to_string(device.join("boot_vga"))
+        .ok()
+        .is_some_and(|s| s.trim() == "1");
+    if model.is_some_and(|name| is_amd_apu_name(name, boot_vga)) {
+        return true;
+    }
+    fs::read_to_string(device.join("product_name"))
+        .ok()
+        .is_some_and(|name| is_amd_apu_name(name.trim(), boot_vga))
+}
+
+/// Whether a card is discrete. NVIDIA never ships an integrated GPU. Intel's
+/// iGPU is always PCI device 00:02.0, so Arc cards elsewhere are discrete.
+/// AMD iGPUs/APUs are excluded via VRAM carveout (<= 2 GiB) or APU/integrated
+/// sysfs hints so hybrid Ryzen + dGPU desktops select the discrete GPU (#5354).
+fn is_discrete(
+    vendor: u32,
+    slot: &str,
+    device: &Path,
+    vram: Option<usize>,
+    model: Option<&str>,
+) -> bool {
+    if vendor == 0x8086 && slot.ends_with("00:02.0") {
+        return false;
+    }
+    if vendor == 0x1002 && amd_is_integrated(device, vram, model) {
+        return false;
+    }
+    true
+}
+
+fn parse_drm_mode(line: &str) -> Option<(u32, u32)> {
+    let trimmed = line.trim();
+    let (w, h) = trimmed.split_once('x').or_else(|| trimmed.split_once('X'))?;
+    let h = h.strip_suffix(['i', 'p', 'I', 'P']).unwrap_or(h);
+    let (w, h) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// Scans `/sys/class/drm/card*-*` for a connected display connector and parses
+/// the first valid `WxH` mode from its `modes` file, preferring connectors
+/// marked `enabled` (#5374).
+pub(crate) fn primary_display_in(root: &Path) -> Option<(u32, u32)> {
+    let Ok(entries) = fs::read_dir(root.join("sys/class/drm")) else {
+        return None;
+    };
+    let mut connectors: Vec<_> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rest = name.strip_prefix("card")?;
+            let (card_num, _) = rest.split_once('-')?;
+            card_num.parse::<u32>().ok()?;
+            Some((name, entry.path()))
+        })
+        .collect();
+    connectors.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut fallback = None;
+    for (_, path) in connectors {
+        let Ok(status) = fs::read_to_string(path.join("status")) else {
+            continue;
+        };
+        if status.trim() != "connected" {
+            continue;
+        }
+        let Ok(modes) = fs::read_to_string(path.join("modes")) else {
+            continue;
+        };
+        let Some(mode) = modes.lines().find_map(parse_drm_mode) else {
+            continue;
+        };
+        let enabled = fs::read_to_string(path.join("enabled"))
+            .ok()
+            .is_some_and(|s| s.trim() == "enabled");
+        if enabled {
+            return Some(mode);
+        }
+        fallback.get_or_insert(mode);
+    }
+    fallback
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn primary_display() -> Option<(u32, u32)> {
+    primary_display_in(Path::new("/"))
+}
+
+struct Card {
+    label: String,
+    model: Option<String>,
+    driver: String,
+    vendor: u32,
+    vram: Option<usize>,
+    discrete: bool,
+}
+
+#[cfg(any(test, target_os = "linux"))]
 fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> Inventory {
+    describe_with_filter(hardware, root, nvidia, None)
+}
+
+fn describe_with_filter(
+    hardware: &mut Hardware,
+    root: &Path,
+    nvidia: &str,
+    device_filter: Option<&str>,
+) -> Inventory {
     let mut inventory = Inventory::default();
     if let Ok(os) = fs::read_to_string(root.join("etc/os-release"))
         && let Some(name) = os
@@ -52,6 +232,7 @@ fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> Inventory {
     {
         hardware.os = name.trim_matches('"').to_owned();
     }
+    (hardware.display_width, hardware.display_height) = primary_display_in(root).unzip();
     let Ok(entries) = fs::read_dir(root.join("sys/class/drm")) else {
         return inventory;
     };
@@ -133,25 +314,60 @@ fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> Inventory {
             || format!("{name} PCI {pci}"),
             |(label, _)| format!("{name} {label}"),
         );
-        cards.push((
+        let discrete = is_discrete(vendor, slot, &device, vram, model);
+        cards.push(Card {
             label,
-            format!("{name} kernel {driver} {}", version.trim())
+            model: model.map(str::to_owned),
+            driver: format!("{name} kernel {driver} {}", version.trim())
                 .trim_end()
                 .to_owned(),
-            Some(vendor),
+            vendor,
             vram,
-        ));
+            discrete,
+        });
     }
+    cards.sort_by(|a, b| a.label.cmp(&b.label));
     inventory.count = cards.len();
-    if let [(name, _, vendor, vram)] = cards.as_slice() {
-        hardware.arch = crate::hardware::architecture(Some(name));
-        hardware.vendor_id = *vendor;
-        hardware.vram_bytes = *vram;
+    // Pick the only card, the only discrete card, or among 2+ genuine discrete
+    // cards honor VKD3D_FILTER_DEVICE_NAME / DXVK_FILTER_DEVICE_NAME and
+    // otherwise choose the discrete card with highest reported VRAM (#5354).
+    let discrete: Vec<&Card> = cards.iter().filter(|c| c.discrete).collect();
+    let needle = device_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let selected = match (cards.as_slice(), discrete.as_slice()) {
+        ([only], _) => Some(only),
+        (_, [one]) => Some(*one),
+        (_, multi) if multi.len() >= 2 => needle
+            .as_deref()
+            .and_then(|f| {
+                multi.iter().copied().find(|card| {
+                    card.model
+                        .as_deref()
+                        .is_some_and(|m| m.to_ascii_lowercase().contains(f))
+                        || card.label.to_ascii_lowercase().contains(f)
+                })
+            })
+            .or_else(|| {
+                let mut best = multi[0];
+                for &card in &multi[1..] {
+                    if card.vram.unwrap_or(0) > best.vram.unwrap_or(0) {
+                        best = card;
+                    }
+                }
+                Some(best)
+            }),
+        _ => None,
+    };
+    if let Some(card) = selected {
+        hardware.arch = crate::hardware::architecture(Some(&card.label));
+        hardware.vendor_id = Some(card.vendor);
+        hardware.vram_bytes = card.vram;
     }
     if !cards.is_empty() {
-        cards.sort();
         let (gpus, drivers): (Vec<_>, Vec<_>) =
-            cards.into_iter().map(|(g, d, _, _)| (g, d)).unzip();
+            cards.into_iter().map(|c| (c.label, c.driver)).unzip();
         hardware.gpu = Some(gpus.join(", "));
         hardware.driver = Some(drivers.join(", "));
     }
@@ -170,6 +386,7 @@ fn empty_hardware() -> Hardware {
         os: std::env::consts::OS.to_owned(),
         driver: None,
         driver_version: None,
+        memory_modules: vec![],
         additional_adapters: vec![],
     }
 }
@@ -203,10 +420,22 @@ fn linux_facts_skip_connectors_and_exclude_unrelated_device_fields() {
 }
 
 #[cfg(target_os = "linux")]
+fn device_filter_from_env() -> Option<String> {
+    ["VKD3D_FILTER_DEVICE_NAME", "DXVK_FILTER_DEVICE_NAME"]
+        .into_iter()
+        .find_map(|key| {
+            let value = std::env::var(key).ok()?;
+            let trimmed = value.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        })
+}
+
+#[cfg(target_os = "linux")]
 fn probe() -> (Hardware, Inventory) {
     let mut hardware = empty_hardware();
     let root = Path::new("/");
-    let mut inventory = describe(&mut hardware, root, "");
+    let filter = device_filter_from_env();
+    let mut inventory = describe_with_filter(&mut hardware, root, "", filter.as_deref());
     if inventory.has_nvidia {
         let mut cmd = std::process::Command::new("/usr/bin/nvidia-smi");
         cmd.args([
@@ -226,7 +455,12 @@ fn probe() -> (Hardware, Inventory) {
             if let Ok(out) = child.wait_with_output()
                 && out.status.success()
             {
-                inventory = describe(&mut hardware, root, &String::from_utf8_lossy(&out.stdout));
+                inventory = describe_with_filter(
+                    &mut hardware,
+                    root,
+                    &String::from_utf8_lossy(&out.stdout),
+                    filter.as_deref(),
+                );
             }
         }
     }
@@ -321,6 +555,163 @@ fn mixed_cards_keep_bus_reports_separate_and_guest_unselected() {
         "card1 AMD Radeon RX 6800: PCIe unknown (max unknown), CPU-visible VRAM BAR 256 MiB"
     ));
     assert!(check.detail.contains("Guest selection unverified"));
-    assert!(hw.vendor_id.is_none() && hw.vram_bytes.is_none());
-    assert_eq!(hw.arch, "unknown");
+    // Both discrete GPUs are genuine: highest reported VRAM wins by default (16 GiB RX 6800 > 8 GiB RTX 3070).
+    assert_eq!(hw.vendor_id, Some(0x1002));
+    assert_eq!(hw.vram_bytes, Some(17179869184));
+    // Explicit device filter overrides VRAM ranking (#5354).
+    let mut filtered = empty_hardware();
+    describe_with_filter(
+        &mut filtered,
+        root,
+        "00000000:04:00.0, NVIDIA GeForce RTX 3070, 8192",
+        Some("RTX 3070"),
+    );
+    assert_eq!(filtered.vendor_id, Some(0x10de));
+    assert_eq!(filtered.arch, "ampere");
+    assert_eq!(filtered.vram_bytes, Some(8192 * 1024 * 1024));
+}
+
+#[test]
+fn the_only_discrete_card_is_selected_beside_an_igpu() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    for (card, uevent) in [
+        ("card1", "PCI_ID=8086:4680\nPCI_SLOT_NAME=0000:00:02.0\n"),
+        ("card2", "PCI_ID=10DE:2216\nPCI_SLOT_NAME=0000:01:00.0\n"),
+    ] {
+        let d = root.join("sys/class/drm").join(card).join("device");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("uevent"), uevent).unwrap();
+    }
+    let mut hw = empty_hardware();
+    describe(&mut hw, root, "00000000:01:00.0, NVIDIA GeForce RTX 3080, 10240");
+    assert_eq!(hw.vendor_id, Some(0x10de));
+    assert_eq!(hw.arch, "ampere");
+    assert_eq!(hw.vram_bytes, Some(10240 * 1024 * 1024));
+    // A second NVIDIA card selects the higher-VRAM discrete card instead of returning None (#5354).
+    let d = root.join("sys/class/drm/card3/device");
+    fs::create_dir_all(&d).unwrap();
+    fs::write(d.join("uevent"), "PCI_ID=10DE:2684\nPCI_SLOT_NAME=0000:02:00.0\n").unwrap();
+    let mut hw = empty_hardware();
+    describe(
+        &mut hw,
+        root,
+        "00000000:01:00.0, NVIDIA GeForce RTX 3080, 10240\n00000000:02:00.0, NVIDIA GeForce RTX 4090, 24576",
+    );
+    assert_eq!(hw.vendor_id, Some(0x10de));
+    assert_eq!(hw.arch, "ada");
+    assert_eq!(hw.vram_bytes, Some(24576 * 1024 * 1024));
+}
+
+#[test]
+fn amd_apu_is_excluded_beside_discrete_gpu_and_dual_dgpus_pick_best() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let apu = root.join("sys/class/drm/card0/device");
+    let nv = root.join("sys/class/drm/card1/device");
+    fs::create_dir_all(&apu).unwrap();
+    fs::create_dir_all(&nv).unwrap();
+    fs::write(apu.join("uevent"), "PCI_ID=1002:164E\nPCI_SLOT_NAME=0000:10:00.0\n").unwrap();
+    fs::write(apu.join("mem_info_vram_total"), "536870912").unwrap(); // 512 MiB UMA carveout
+    fs::write(nv.join("uevent"), "PCI_ID=10DE:2704\nPCI_SLOT_NAME=0000:01:00.0\n").unwrap();
+
+    let mut hw = empty_hardware();
+    describe(&mut hw, root, "00000000:01:00.0, NVIDIA GeForce RTX 4080, 16384");
+    assert_eq!(hw.vendor_id, Some(0x10de));
+    assert_eq!(hw.arch, "ada");
+    assert_eq!(hw.vram_bytes, Some(16384 * 1024 * 1024));
+
+    // Even with a 4 GiB UMA carveout, Ryzen APU name hints + boot_vga exclude the iGPU.
+    fs::write(apu.join("mem_info_vram_total"), "4294967296").unwrap();
+    fs::write(apu.join("boot_vga"), "1\n").unwrap();
+    for apu_name in [
+        "AMD Radeon(TM) Graphics (Raphael)",
+        "AMD Radeon Graphics (Granite Ridge)",
+        "AMD Radeon 780M (Phoenix)",
+        "AMD Radeon 680M (Rembrandt)",
+        "AMD Radeon Graphics (Cezanne)",
+        "AMD Radeon Graphics (Renoir)",
+        "AMD Radeon 890M (Strix Point)",
+    ] {
+        fs::write(apu.join("product_name"), format!("{apu_name}\n")).unwrap();
+        let mut hw = empty_hardware();
+        describe(&mut hw, root, "00000000:01:00.0, NVIDIA GeForce RTX 4080, 16384");
+        assert_eq!(hw.vendor_id, Some(0x10de), "{apu_name}");
+        assert_eq!(hw.arch, "ada", "{apu_name}");
+    }
+
+    // An AMD APU as the sole card in the system is still selected.
+    fs::remove_dir_all(root.join("sys/class/drm/card1")).unwrap();
+    let mut solo = empty_hardware();
+    describe(&mut solo, root, "");
+    assert_eq!(solo.vendor_id, Some(0x1002));
+}
+
+#[test]
+fn selection_across_igpu_and_dgpu_combinations() {
+    const IGPU: &str = "8086:4680 0000:00:02.0";
+    const ARC: &str = "8086:56A0 0000:03:00.0";
+    const AMD: &str = "1002:73BF 0000:04:00.0";
+    const NV: &str = "10DE:2216 0000:01:00.0";
+    const NV2: &str = "10DE:2504 0000:02:00.0";
+    for (cards, want) in [
+        (&[IGPU][..], Some(0x8086)),
+        (&[IGPU, NV], Some(0x10de)),
+        (&[IGPU, AMD], Some(0x1002)),
+        (&[IGPU, ARC], Some(0x8086)),
+        // 2+ discrete cards pick deterministically (first discrete when VRAM is unknown).
+        (&[IGPU, ARC, NV], Some(0x8086)),
+        (&[AMD, NV], Some(0x1002)),
+        (&[NV, NV2], Some(0x10de)),
+        (&[IGPU, NV, NV2], Some(0x10de)),
+    ] {
+        let t = tempfile::tempdir().unwrap();
+        for (i, card) in cards.iter().enumerate() {
+            let (id, slot) = card.split_once(' ').unwrap();
+            let d = t.path().join(format!("sys/class/drm/card{i}/device"));
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("uevent"), format!("PCI_ID={id}\nPCI_SLOT_NAME={slot}\n")).unwrap();
+        }
+        let mut hw = empty_hardware();
+        describe(&mut hw, t.path(), "");
+        assert_eq!(hw.vendor_id, want, "{cards:?}");
+    }
+}
+
+#[test]
+fn primary_display_reads_connected_drm_connectors_and_prefers_enabled() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let drm = root.join("sys/class/drm");
+    fs::create_dir_all(&drm).unwrap();
+    assert_eq!(primary_display_in(root), None);
+
+    // Disconnected connector is ignored.
+    let disc = drm.join("card0-HDMI-A-1");
+    fs::create_dir_all(&disc).unwrap();
+    fs::write(disc.join("status"), "disconnected\n").unwrap();
+    fs::write(disc.join("enabled"), "disabled\n").unwrap();
+    fs::write(disc.join("modes"), "3840x2160\n").unwrap();
+    assert_eq!(primary_display_in(root), None);
+
+    // Connected but not enabled connector is used as fallback (and interlaced/invalid modes handled).
+    let conn_disabled = drm.join("card0-DP-1");
+    fs::create_dir_all(&conn_disabled).unwrap();
+    fs::write(conn_disabled.join("status"), "connected\n").unwrap();
+    fs::write(conn_disabled.join("enabled"), "disabled\n").unwrap();
+    fs::write(conn_disabled.join("modes"), "invalid\n1920x1080i\n1280x720\n").unwrap();
+    assert_eq!(primary_display_in(root), Some((1920, 1080)));
+
+    // Enabled connected connector takes precedence (including ultrawide modes).
+    let conn_enabled = drm.join("card1-DP-2");
+    fs::create_dir_all(&conn_enabled).unwrap();
+    fs::write(conn_enabled.join("status"), "connected\n").unwrap();
+    fs::write(conn_enabled.join("enabled"), "enabled\n").unwrap();
+    fs::write(conn_enabled.join("modes"), "3440x1440\n2560x1440\n").unwrap();
+    assert_eq!(primary_display_in(root), Some((3440, 1440)));
+
+    // describe() populates display_width and display_height from DRM connectors.
+    let mut hw = empty_hardware();
+    describe(&mut hw, root, "");
+    assert_eq!((hw.display_width, hw.display_height), (Some(3440), Some(1440)));
 }

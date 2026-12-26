@@ -1,5 +1,5 @@
 import { renderSubviewLink } from './settings/links'
-import { bindingConflicts } from './settings/bindings'
+import { bindingConflicts, bindingKeyId } from './settings/bindings'
 import { backendText } from '../backend-text'
 import {
   autoCenterOptions,
@@ -44,7 +44,7 @@ function formatKeyLabel(token: string): string {
   if (map[token]) return map[token]
   if (/^0x[0-9a-f]{2}$/i.test(token)) {
     const code = Number.parseInt(token.slice(2), 16)
-    if (code >= 0x70 && code <= 0x7b) return `F${code - 0x6f}`
+    if (code >= 0x70 && code <= 0x87) return `F${code - 0x6f}`
     if (code >= 0x60 && code <= 0x69) return `Num${code - 0x60}`
     const vkNames: Record<number, string> = {
       0x14: 'Caps',
@@ -104,8 +104,11 @@ function domKeyToToken(event: KeyboardEvent): string | null {
     ArrowDown: 'Down',
   }
   if (named[code]) return named[code]
-  if (/^F([1-9]|1[0-2])$/.test(code)) {
+  if (/^F([1-9]|1\d|2[0-4])$/.test(code)) {
     return code
+  }
+  if (/^F([1-9]|1\d|2[0-4])$/.test(key)) {
+    return key
   }
   const extraVk: Record<string, number> = {
     CapsLock: 0x14,
@@ -270,13 +273,15 @@ function commitCapturedKey(token: string): void {
   const { action, index } = state.capturingBind
   state.capturingBind = null
   const current = [...(state.bindingsState.keys[action] ?? [])]
-  const existingIdx = current.findIndex(k => k.toLowerCase() === token.toLowerCase())
-  // Replacing a slot with a key that already belongs to the same action
-  // removes only the old slot. Never overwrite an unrelated third key.
   if (index === null && current.length && state.boot.singleKeyActions.includes(action)) {
     views.drawSettingsTabContent()
     return
   }
+  const key = bindingKeyId(token)
+  const matches = (existing: string) => bindingKeyId(existing) === key
+  const existingIdx = current.findIndex(matches)
+  // Replacing a slot with a key that already belongs to the same action
+  // removes only the old slot. Never overwrite an unrelated third key.
   if (index === null) {
     if (existingIdx === -1) current.push(token)
   } else if (existingIdx !== -1 && existingIdx !== index) {
@@ -286,7 +291,7 @@ function commitCapturedKey(token: string): void {
   }
   state.bindingsState.keys[action] = current
   views.drawSettingsTabContent()
-  const selected = current.findIndex(k => k.toLowerCase() === token.toLowerCase())
+  const selected = current.findIndex(matches)
   el(`bind-${action}-${selected}`)?.focus({ preventScroll: true })
   void persistBindings(t('Keybind saved'))
 }
@@ -393,10 +398,19 @@ function renderKeybindsTab(bindingsOnly = true): string {
           </details>`
       }
 
+      const hasAircraft = group.actions.some(action => action.key === 'AircraftYawLeft')
       return `
         <div class="adv-section">
           <h3 class="adv-section-title">${tx(group.title)}</h3>
-          <div class="flat-rows">${rowsHtml}</div>
+          <div class="flat-rows">
+            ${hasAircraft ? renderBindingSwitch('aircraftBumperYaw',
+              'Aircraft Bumper Yaw',
+              'Classic PC flight layout for keyboard, Xbox and DualSense. Controller remapping requires Extra PC keys.') : ''}
+            ${hasAircraft ? renderBindingSwitch('aircraftTenkeyless',
+              'Aircraft Tenkeyless',
+              'While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).') : ''}
+            ${rowsHtml}
+          </div>
         </div>`
     })
     .join('')
@@ -558,6 +572,8 @@ function handleBindingChange(target: HTMLInputElement | HTMLSelectElement): bool
       | 'menuMouse'
       | 'keyboardDriving'
       | 'nativeActions'
+      | 'aircraftBumperYaw'
+      | 'aircraftTenkeyless'
       | 'autoPadLayout'
       | 'wheelWeaponSwitch'
     state.bindingsState[key] = (target as HTMLInputElement).checked

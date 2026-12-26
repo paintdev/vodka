@@ -199,12 +199,12 @@
   box-shadow:
     inset 0 1px 0 #fff4,
     0 6px 15px -7px #0009;
-  background: #4641d9;
-  color: white;
+  background: #5865f2;
+  color: #ffffff;
 }
-.top .rail-link.kofi {
-  background: #72a4f2;
-  color: #202020;
+.top .rail-link.github {
+  background: #24292f;
+  color: #ffffff;
 }
 .top .rail-link > * {
   transform: skewX(12deg);

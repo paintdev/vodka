@@ -30,7 +30,7 @@ function Set-TomlPackageVersion([string]$Path, [string]$PkgName, [string]$NewVer
         if ($parts[$i] -cmatch '^(?:\[package\]|\[\[package\]\])\s' -and
             $parts[$i] -cmatch "(?m)^name\s*=\s*`"$([regex]::Escape($PkgName))`"\s*$") {
             $found++
-            $parts[$i] = [regex]::Replace($parts[$i], '(?m)^(\s*version\s*=\s*")([^"]+)("\s*)$', ('${1}' + $NewVersion + '${3}'), 1)
+            $parts[$i] = ([regex]'(?m)^(\s*version\s*=\s*")([^"]+)("\s*)$').Replace($parts[$i], ('${1}' + $NewVersion + '${3}'), 1)
         }
     }
     if ($found -ne 1) {
@@ -42,7 +42,7 @@ function Set-TomlPackageVersion([string]$Path, [string]$PkgName, [string]$NewVer
 function Set-JsonVersion([string]$Path, [string]$NewVersion) {
     $raw = [IO.File]::ReadAllText($Path)
     $pattern = '("version"\s*:\s*")([^"]+)(")'
-    $updated = [regex]::Replace($raw, $pattern, ('${1}' + $NewVersion + '${3}'), 1)
+    $updated = ([regex]$pattern).Replace($raw, ('${1}' + $NewVersion + '${3}'), 1)
     if ($updated -ceq $raw -and $raw -notmatch ('"version"\s*:\s*"' + [regex]::Escape($NewVersion) + '"')) {
         throw "Failed to update version in '$Path'."
     }
@@ -196,9 +196,8 @@ if ($needsBump) {
                 ""
             ) + $commits + @("")
             $sectionText = $entry -join $nl
-            $updatedChangelog = [regex]::Replace(
+            $updatedChangelog = ([regex]'(?m)^(# Changelog\r?\n\r?\n)').Replace(
                 $changelogRaw,
-                '(?m)^(# Changelog\r?\n\r?\n)',
                 { param($m) $m.Value + $sectionText + $nl },
                 1
             )

@@ -11,8 +11,9 @@ VODKA REVIVED keeps the exact same data, save, settings, install, and shader cac
 ## Repository & credits
 
 - Source & releases: [github.com/paintdev/vodka](https://github.com/paintdev/vodka)
+- Community Discord: [discord.gg/TaRAE2eTmJ](https://discord.gg/TaRAE2eTmJ)
 - Original VODKA by **skuza** · Revived by **paint**
-- Original community: [VODKA on Fluxer](https://fluxer.gg/KWtkSeP9) · [Support skuza on Ko-fi](https://ko-fi.com/skuza)
+- Original credits: [VODKA on Fluxer](https://fluxer.gg/KWtkSeP9) · [Support skuza on Ko-fi](https://ko-fi.com/skuza)
 
 ## Requirements
 

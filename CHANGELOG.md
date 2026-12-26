@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.3 - Automated release
+
+Automated VODKA REVIVED release built from `main`. Existing saves, settings, and directories remain unchanged.
+
+- Replace Fluxer/Ko-fi links with Discord and GitHub Repo; add Discord to README (60e7231)
+
 ## 0.8.2 - VODKA REVIVED
 
 **Upgrade from v0.8.1.** Keep your saves, settings, install folder, and shader cache. All 25,904 translated game shaders stay 100% warm; replacement shaders are compiled with pinned Microsoft DXC `1.9.2602.17` for reproducible CI builds.

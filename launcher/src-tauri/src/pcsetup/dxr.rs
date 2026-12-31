@@ -533,8 +533,8 @@ pub(crate) fn dxr_check(dxr: &Dxr, gpu: &str, app: &str, drs: &Drs, repair: bool
             TITLE,
             Status::Warn,
             match dxr.tier {
-                Some(raw) if raw > 0 => format!("{gpu} reports DXR tier {} to VODKA REVIVED. Its lighting needs tier 1.1.", tier_name(raw)),
-                _ => format!("{gpu} reports no DXR support to VODKA REVIVED. Its lighting needs tier 1.1."),
+                Some(raw) if raw > 0 => format!("{gpu} reports DXR tier {} to VODKA. Its lighting needs tier 1.1.", tier_name(raw)),
+                _ => format!("{gpu} reports no DXR support to VODKA. Its lighting needs tier 1.1."),
             },
         )
         .guide("dxr-driver"),
@@ -542,7 +542,7 @@ pub(crate) fn dxr_check(dxr: &Dxr, gpu: &str, app: &str, drs: &Drs, repair: bool
             "dxr",
             TITLE,
             Status::Info,
-            "Turned off in VODKA REVIVED's launch settings, so lighting is simplified.",
+            "Turned off in VODKA's launch settings, so lighting is simplified.",
         ),
         DxrKind::DriverProfileDisabled => {
             let detail = match (dxr.off, drs) {
@@ -959,7 +959,7 @@ mod tests {
 
     #[test]
     fn another_runners_outstanding_restore_point_is_never_replaced() {
-        const OLD: &str = r"E:\Old VODKA REVIVED\vodka.exe";
+        const OLD: &str = r"E:\Old VODKA\vodka.exe";
         let old = DxrBackup {
             version: 1,
             operation: "old".into(),
@@ -1060,7 +1060,7 @@ mod tests {
             assert!(!backup.restored(EXE, &unread()));
         }
         // A repair for this runner is refused while the old point's owner is unread.
-        const OLD: &str = r"E:\Old VODKA REVIVED\vodka.exe";
+        const OLD: &str = r"E:\Old VODKA\vodka.exe";
         let mut store = Mock::new(Some(0), 1);
         store.others.push((OLD.into(), unread()));
         let old = DxrBackup { exe: OLD.into(), ..backup(Prior::Inherited) };

@@ -226,27 +226,25 @@ fn fastest_mask(cores: &[(u8, u64)]) -> Option<u64> {
     Some(cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1))
 }
 
-/// Group-0 third-level caches reported by the OS: `(size_bytes, processor_mask)`.
-fn l3_caches() -> Vec<(u64, u64)> {
-    /// A cache's entry: its level at 8, its size at 12, its processors'
-    /// mask at 40 and their group at 48.
-    const ENTRY: usize = 56;
-    described(CACHE)
-        .unwrap_or_default()
-        .iter()
-        .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
-        .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
-        .collect()
-}
-
 /// The host's better cores, as a mask of their processors: of its cores of
 /// the fastest class, those under the largest third-level cache where cache
 /// sizes differ, or one sufficiently large domain when equal-sized L3 caches
 /// span multiple CCDs; otherwise all of that class. `None` where the host
 /// does not describe its cores or has several processor groups.
-fn better(cores: &[(u8, u64)], caches: &[(u64, u64)]) -> Option<(u64, u64)> {
+fn better(cores: &[(u8, u64)]) -> Option<(u64, u64)> {
+    /// A cache's entry: its level at 8, its size at 12, its processors'
+    /// mask at 40 and their group at 48.
+    const ENTRY: usize = 56;
     let fast = fastest_mask(cores)?;
-    let under = largest_cache_mask(caches, fast);
+    // (size, the processors under it) of each third-level cache over them.
+    let caches: Vec<(u64, u64)> = described(CACHE)
+        .unwrap_or_default()
+        .iter()
+        .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
+        .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
+        .filter(|cache| cache.1 & fast != 0)
+        .collect();
+    let under = largest_cache_mask(&caches, fast);
     let preferred = if under & fast != 0 { under & fast } else { fast };
     // A second equal-class cache domain is not an efficiency core.
     Some((preferred, fast))
@@ -286,8 +284,10 @@ fn mode() -> Mode {
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
+    register_title_start();
     if let Some(mask) = bound_to() {
         larp_gpu::set_frame_threads(mask.count_ones() as usize);
+        larp_gpu::driver_threads::set_frame_processors(mask as u64);
         larp_gpu::on_frame_thread(frame_thread);
         if background_ecores_mask().is_some() {
             larp_gpu::on_background_thread(bind_background_ecores);
@@ -300,44 +300,6 @@ pub fn start() {
 static BACKGROUND_MASK: AtomicU64 = AtomicU64::new(0);
 fn spare_cores(allowed: u64, fast: u64) -> u64 {
     let slow = allowed & !fast;
-    if slow.count_ones() >= 4 && (allowed & fast).count_ones() >= 4 { slow } else { 0 }
-}
-
-/// Computes the background E-core mask from the full core & L3 cache topology.
-///
-/// On 3-tier hybrid CPUs (e.g. Intel Core Ultra: P-cores, Compute E-cores, and
-/// L3-less SoC Low-Power E-cores), excludes the lowest efficiency tier and any
-/// cores outside an L3 cache domain so DirectStorage decompression and shader
-/// compilation stay on L3-backed Compute E-cores (#4193). Two-tier hybrid CPUs
-/// (P + E sharing L3) and homogeneous CPUs retain their existing behavior.
-fn spare_cores_for_topology(
-    cores: &[(u8, u64)],
-    caches: &[(u64, u64)],
-    allowed: u64,
-    fast: u64,
-) -> u64 {
-    let mut slow = allowed & !fast;
-    if slow == 0 {
-        return 0;
-    }
-    let mut classes: Vec<u8> = cores.iter().map(|&(class, _)| class).collect();
-    classes.sort_unstable();
-    classes.dedup();
-    if classes.len() >= 3 {
-        let lowest = classes[0];
-        let lp_mask = cores
-            .iter()
-            .filter(|&&(class, _)| class == lowest)
-            .fold(0u64, |all, &(_, mask)| all | mask);
-        slow &= !lp_mask;
-    }
-    let l3_backed = caches
-        .iter()
-        .filter(|&&(size, _)| size > 0)
-        .fold(0u64, |all, &(_, mask)| all | mask);
-    if l3_backed != 0 {
-        slow &= l3_backed;
-    }
     if slow.count_ones() >= 4 && (allowed & fast).count_ones() >= 4 { slow } else { 0 }
 }
 
@@ -458,8 +420,7 @@ fn chosen() -> Placement {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return Placement::default();
     }
-    let caches = l3_caches();
-    let Some((better, fast)) = better(&cores, &caches) else {
+    let Some((better, fast)) = better(&cores) else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return Placement::default();
     };
@@ -476,7 +437,7 @@ fn chosen() -> Placement {
         );
         return selected;
     };
-    BACKGROUND_MASK.store(spare_cores_for_topology(&cores, &caches, allowed as u64, fast), Relaxed);
+    BACKGROUND_MASK.store(spare_cores(allowed as u64, fast), Relaxed);
     larp_gpu::list::set_stream_topology(physical, background_ecores_count());
     tracing::info!(
         bound = listed(wanted as u64),
@@ -624,7 +585,7 @@ fn register_pro_audio() -> Option<ProAudio> {
 // boosting more workers can starve the threads they depend on.
 pub(crate) fn audio_mmcss() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| priority_opt_in(std::env::var("LARP_AUDIO_MMCSS").ok().as_deref()))
+    *ON.get_or_init(|| larp_core::switch::is_on(std::env::var("LARP_AUDIO_MMCSS").ok().as_deref()))
 }
 
 /// Keep the returned guard for the whole worker loop. XMA can opt out of
@@ -664,6 +625,11 @@ fn ensure_title_audio(priority: i32, register: impl FnOnce() -> Option<ProAudio>
 pub fn title_thread() {
     console_float_mode();
     bind(current_thread(), Side::Title);
+    // Layer Rust threads that execute title callbacks (`xasync`, `gameinput: poll`,
+    // `lifecycle`) skip `.CRT$XLAV` attach so Rust's `std::thread` initializes
+    // static TLS untouched, and attach to title images here once started.
+    // On `title-main`, boot attach is still in progress so this is a clean no-op.
+    larp_loader::attach_current_thread();
 }
 
 /// Called before DLL attach and TLS callbacks. Layer workers that only run
@@ -717,9 +683,20 @@ struct Start {
     parameter: *mut c_void,
 }
 
+fn register_title_start() {
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    REGISTERED.call_once(|| {
+        larp_loader::register_title_thread_entry(title_start as *const () as usize);
+    });
+}
+
 /// Where a title image's new thread starts: the console's floating point
 /// mode first, then the title's own start routine.
 extern "system" fn title_start(start: *mut c_void) -> u32 {
+    // Idempotent safety net if this thread was created before boot attach
+    // completed and resumed afterward; `.CRT$XLAV` already attached normal
+    // post-boot title threads.
+    larp_loader::attach_current_thread();
     // SAFETY: made by `CreateThread` below with `Box::into_raw`, for this
     // thread alone.
     let Start { start, parameter } = *unsafe { Box::from_raw(start.cast::<Start>()) };
@@ -782,6 +759,7 @@ pub extern "system" fn CreateThread(
     flags: u32,
     id: *mut u32,
 ) -> *mut c_void {
+    register_title_start();
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
     let (start, parameter, wrapped) = if !start.is_null() {
         // SAFETY: the title passes a thread start routine with this signature.
@@ -952,7 +930,7 @@ pub extern "system" fn SetThreadGroupAffinity(
 pub fn effective_frame_threads() -> usize {
     bound_to()
         .map(|m| m.count_ones() as usize)
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()))
+        .unwrap_or_else(|| larp_core::processors().map_or(8, |n| n.get()))
 }
 
 /// Caps title thread priority requests on 6-core/12-thread and smaller CPUs
@@ -985,19 +963,12 @@ fn title_priority_max() -> Option<i32> {
     })
 }
 
-fn priority_opt_in(value: Option<&str>) -> bool {
-    value.is_some_and(|s| {
-        let s = s.trim();
-        s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
-    })
-}
-
 /// Opt-in pending timing on this runtime. Adapted from ka1qux/clancy-larp
 /// 9be9ccf (GPL-3.0-or-later). Here list resets can be replayed by helpers,
 /// so the runner scopes the boost to the title's actual render phases.
 pub fn recording_priority_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| priority_opt_in(std::env::var("LARP_RECORD_PRIORITY").ok().as_deref()))
+    *ON.get_or_init(|| larp_core::switch::is_on(std::env::var("LARP_RECORD_PRIORITY").ok().as_deref()))
 }
 
 /// Preserve the title's priority cap and any priority change during a phase.
@@ -1577,16 +1548,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn recording_priority_and_audio_mmcss_require_explicit_opt_in() {
-        for value in [None, Some("0"), Some("off"), Some("false"), Some("other")] {
-            assert!(!super::priority_opt_in(value));
-        }
-        for value in [" 1 ", "ON", "true"] {
-            assert!(super::priority_opt_in(Some(value)));
-        }
-    }
-
-    #[test]
     fn recording_priority_respects_title_cap_and_restores_after_nested_phases() {
         use std::cell::Cell;
         for (cap, expected) in [(None, 2), (Some(15), 2), (Some(1), 1), (Some(0), 0), (Some(-2), -2)] {
@@ -1655,72 +1616,6 @@ pub(crate) mod tests {
         assert_eq!(super::spare_cores(0x7fff, 0x0fff), 0);
         assert_eq!(super::spare_cores(0xffff, 0xffff), 0);
         assert_eq!(super::spare_cores(0xf001, 0x0fff), 0);
-    }
-
-    #[test]
-    fn three_tier_hybrid_excludes_soc_lp_ecores_from_background_mask() {
-        // Synthetic Intel Core Ultra (Meteor Lake / Arrow Lake) 6P (SMT=12) + 8E + 2 LP-E:
-        // P-cores: bits 0..12 (class 2), Compute E-cores: bits 12..20 (class 1),
-        // SoC LP E-cores: bits 20..22 (class 0, no L3).
-        let mut cores = Vec::new();
-        for p in 0..6u32 {
-            cores.push((2u8, 0b11u64 << (p * 2)));
-        }
-        for e in 0..8u32 {
-            cores.push((1u8, 1u64 << (12 + e)));
-        }
-        for lp in 0..2u32 {
-            cores.push((0u8, 1u64 << (20 + lp)));
-        }
-        let p_mask = (1u64 << 12) - 1;
-        let compute_e_mask = ((1u64 << 8) - 1) << 12;
-        let lp_e_mask = ((1u64 << 2) - 1) << 20;
-        let all = p_mask | compute_e_mask | lp_e_mask;
-        let l3 = [(24 * 1024 * 1024, p_mask | compute_e_mask)];
-
-        let fast = super::fastest_mask(&cores).unwrap();
-        assert_eq!(fast, p_mask);
-        // With L3 topology present: LP E-cores are excluded, Compute E-cores remain.
-        assert_eq!(super::spare_cores_for_topology(&cores, &l3, all, fast), compute_e_mask);
-        // Even if cache data is absent, 3 distinct EfficiencyClass tiers exclude class 0 LP E-cores.
-        assert_eq!(super::spare_cores_for_topology(&cores, &[], all, fast), compute_e_mask);
-        // Even if the OS reports only 2 efficiency classes (E and LP-E both class 0),
-        // L3-less LP E-cores are still excluded by the L3 cache mask.
-        let two_class_cores: Vec<(u8, u64)> = cores
-            .iter()
-            .map(|&(class, mask)| (if class == 2 { 1 } else { 0 }, mask))
-            .collect();
-        assert_eq!(
-            super::spare_cores_for_topology(&two_class_cores, &l3, all, fast),
-            compute_e_mask
-        );
-    }
-
-    #[test]
-    fn two_tier_hybrid_and_homogeneous_topologies_are_unchanged() {
-        // Synthetic 8P (SMT=16) + 8E (2-tier, e.g. Core i7-14700K / i9-13900K):
-        // P-cores: bits 0..16 (class 1), E-cores: bits 16..24 (class 0), shared L3.
-        let mut cores = Vec::new();
-        for p in 0..8u32 {
-            cores.push((1u8, 0b11u64 << (p * 2)));
-        }
-        for e in 0..8u32 {
-            cores.push((0u8, 1u64 << (16 + e)));
-        }
-        let p_mask = (1u64 << 16) - 1;
-        let e_mask = ((1u64 << 8) - 1) << 16;
-        let all = p_mask | e_mask;
-        let l3 = [(30 * 1024 * 1024, all)];
-        let fast = super::fastest_mask(&cores).unwrap();
-        assert_eq!(fast, p_mask);
-        assert_eq!(super::spare_cores_for_topology(&cores, &l3, all, fast), e_mask);
-        assert_eq!(super::spare_cores_for_topology(&cores, &[], all, fast), e_mask);
-
-        // Homogeneous 8-core (16-thread) CPU: no slow cores -> 0.
-        let homogeneous: Vec<(u8, u64)> = (0..8u32).map(|c| (0u8, 0b11u64 << (c * 2))).collect();
-        let homo_all = (1u64 << 16) - 1;
-        let homo_fast = super::fastest_mask(&homogeneous).unwrap();
-        assert_eq!(super::spare_cores_for_topology(&homogeneous, &[(32 * 1024 * 1024, homo_all)], homo_all, homo_fast), 0);
     }
 
     #[test]

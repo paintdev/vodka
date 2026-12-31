@@ -1,4 +1,5 @@
 import { prepareRow, rowShortcut, showRow, syncPicker } from './settings/selector'
+import { hasNews, newsSearch, noteNews } from '../whats-new'
 import { parents, settingsSections } from './settings/sections'
 import { profileLabel, renderProfileControls } from '../profiles'
 import { settingCopy } from './settings/copy'
@@ -6,6 +7,7 @@ import { pinKeys } from '../runner-settings'
 import { int8Advice, presetAdvice, suggestInt8 } from '../budget'
 import { fitBadges, icons, launchFields, resolutionChoices, resolutionForAspect, settingsTabs } from '../controls'
 import { currentFit, renderFitBar } from '../vram-fit'
+import { chosenDisplay, gameDisplayOptions, refreshDisplays } from '../displays'
 import { setNotice, updateSyncPill } from '../feedback'
 import { t } from '../i18n'
 import { saveConfig, saveTitleSetting } from '../persistence'
@@ -18,6 +20,8 @@ import type { LaunchOptions, SettingsTab } from '../types'
 import { esc } from '../ui'
 import { type Page, views } from '../views'
 import { drawGraphicsTop, showPreset } from './settings/graphics-top'
+import { backToTop } from '../long-page'
+import { watchPadLook } from './remap'
 import { renderDlssRuntimeCallouts } from './settings/presets'
 import { renderSection } from './settings/rows'
 import { filterRow, highlighted, searchTerms } from './settings/search'
@@ -51,11 +55,6 @@ function syncSliderInPlace(key: string): void {
 }
 
 function refreshSettingsViewPreservingFocus(): void {
-  if (state.tab === 'Play') {
-    views.updateQuickGraphics()
-    return
-  }
-  if (state.tab !== 'Settings') return
   drawSettingsTabContent()
 }
 
@@ -81,10 +80,15 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
     const after = selectedFrameGenProvider()
     if (before !== after && after !== 'none') state.config.launch.useMfgUnlocker = after === 'unlocker'
   }
+  if (key === 'gameDisplay') {
+    state.config.launch.gameDisplayName = chosenDisplay()?.name ?? ''
+    void refreshDisplays()
+  }
   const field = launchFields.find(f => f.key === key)
   const label = key === 'resolution' ? t('Resolution') : t(field?.label ?? key)
   const choice = field?.choices?.find(([id]) => id === String(value))
-  const valStr = choice ? launchChoiceLabel(choice[1])
+  const valStr = key === 'gameDisplay' ? gameDisplayOptions().find(([id]) => id === value)?.[1] ?? ''
+    : choice ? launchChoiceLabel(choice[1])
     : typeof value === 'boolean' ? (value ? t('On') : t('Off'))
     : value == null ? t('Default') : formatChoiceLabel(String(value))
   void saveConfig(`${label}: ${valStr}`).catch(() => undefined)
@@ -238,9 +242,11 @@ export function revealSetting(key: string): void {
 function decorateRow(row: HTMLElement, key: string): void {
   const label = row.querySelector<HTMLElement>('.setting-label')!
   const cell = row.querySelector<HTMLElement>('.setting-control-cell')
-  if (!cell || ['aspectRatio', 'palette', 'version', 'desktopShortcut', 'keybinds', 'experimental', 'driverProfile', 'preset'].includes(key)) return
+  if (!cell || ['aspectRatio', 'palette', 'version', 'desktopShortcut', 'playtime', 'keybinds', 'buttons', 'experimental', 'driverProfile', 'preset'].includes(key)) return
   const existing = cell.querySelector<HTMLButtonElement>('.revert-btn')
   if (existing) {
+    // A locked model is still the saved fallback, including for the R shortcut.
+    if (key === 'dlssPreset' || key === 'rrPreset') return
     // A disabled dependency can still have an explicit preference to clear.
     if (key !== 'frame_generator' || !state.hardwarePending) existing.disabled = false
     return
@@ -297,7 +303,7 @@ function renderInspectorNotes(filtering: boolean, host: HTMLElement): string {
 function drawSettingsTabContent(): void {
   const host = el('settings-content')
   if (!host) return
-  const scroller = host.closest?.<HTMLElement>('.settings-scroll') ?? host
+  const scroller = el('canvas') ?? host
   const viewKey = `${state.settingsTab}|${state.changedOnly ? '1' : '0'}|${state.search.trim()}`
   const sameView = host.dataset.viewKey === viewKey
   const prevScrollTop = scroller.scrollTop
@@ -312,6 +318,7 @@ function drawSettingsTabContent(): void {
   const input = el<HTMLInputElement>('setting-search')
   if (input && input.value !== state.search) input.value = state.search
   const terms = searchTerms(state.search)
+  const asked = newsSearch(state.search, t)
   const filtering = terms.length > 0 || state.changedOnly
   const sections = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : [])
   const changed = state.changedOnly ? changedSettings(sections) : undefined
@@ -337,7 +344,8 @@ function drawSettingsTabContent(): void {
       // mounted even if the player found it by searching for that pill.
       const capturing = state.capturingBind?.action === key
       if (!capturing && ((changed && !changed.has(key)) ||
-          (terms.length && !filterRow(row, key, state.definitions.get(key), terms, section.label)))) {
+          (asked ? !hasNews(key, asked)
+            : terms.length && !filterRow(row, key, state.definitions.get(key), terms, section.label)))) {
         row.remove()
         continue
       }
@@ -386,17 +394,17 @@ function drawSettingsTabContent(): void {
   }
   const fallback = terms.length ? 'setting-search' : filtering ? 'changed-filter' : 'category-' + state.settingsTab
   const top = !filtering && state.settingsTab === 'graphics'
-  // Graphics opens on the current preset. Keep it, or the selected row, through redraws.
-  const preset = top && !prevRow ? (sameView && el('row-info')?.dataset.preset) || 'current' : undefined
   drawGraphicsTop(fit, top)
   const selected = replaceSettingsRows(host, fragment, fallback)
   syncSettingsCounts()
-  if (preset) showPreset(preset === 'custom' ? undefined : preset)
+  // Start on the current mix and follow keyboard focus through preset changes.
+  if (top && !prevRow) showPreset(document.activeElement?.closest<HTMLElement>('.look')?.dataset.profile)
   else showRow(selected)
   drawVramCard()
   const notes = el('inspector-notes')
   if (notes) notes.innerHTML = renderInspectorNotes(filtering, host)
-  if (sameView) {
+  // Seen from another page, long-page.ts keeps the reader's place.
+  if (sameView && state.tab === 'Settings') {
     if (prevScrollTop > 0 && selected && prevRowKey && selected.dataset.rowKey === prevRowKey && prevRowOffset !== null
         && typeof selected.getBoundingClientRect === 'function' && typeof scroller.getBoundingClientRect === 'function'
         && scroller.getBoundingClientRect().height > 0) {
@@ -407,10 +415,13 @@ function drawSettingsTabContent(): void {
       scroller.scrollTop = prevScrollTop
     }
   }
-  scroller.onpointermove = focusRow
-  scroller.addEventListener('focusin', focusRow)
+  const rows = el('settings-scroll') ?? host
+  rows.onpointermove = focusRow
+  rows.addEventListener('focusin', focusRow)
   updateSyncPill()
   views.updateChrome()
+  void watchPadLook()
+  noteNews()
 }
 
 export function selectSettingsSection(section: SettingsTab, selectTab: (tab: 'Settings') => void, path?: string): void {
@@ -419,11 +430,11 @@ export function selectSettingsSection(section: SettingsTab, selectTab: (tab: 'Se
   state.changedOnly = false
   state.settingsTab = path ? 'launcher' : section
   el('settings-content')?.querySelector('.focused')?.classList.remove('focused')
-  if (state.tab === 'Settings') drawSettingsTabContent()
-  else selectTab('Settings')
-  const canvas = el('canvas')
-  if (canvas) canvas.scrollTop = 0
-  el('settings-scroll')?.scrollTo(0, 0)
+  drawSettingsTabContent()
+  if (state.tab === 'Settings') {
+    if (state.settingsTab === 'display') void refreshDisplays()
+    backToTop()
+  } else selectTab('Settings')
   if (path) focusPath(path)
   else document.querySelector<HTMLElement>('.setting-row.focused, .version-view button, .look[tabindex="0"]')?.focus({ preventScroll: true })
 }
@@ -435,8 +446,8 @@ export function handleSettingsShortcut(event: KeyboardEvent): boolean {
     const input = el<HTMLInputElement>('setting-search')!
     input.value = ''
     input.focus()
-    el('canvas')?.scrollTo(0, 0)
     drawSettingsTabContent()
+    backToTop()
   } else if (event.key === 'Escape' && parents[state.settingsTab]) {
     selectSettingsSection(parents[state.settingsTab]!, () => {})
   } else if (event.key === '/' && !(event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable]'))) {

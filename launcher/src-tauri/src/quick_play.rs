@@ -73,9 +73,16 @@ impl Session {
             return Action::None;
         }
         let failed = status["failed"] == true;
+        // The native renderer prepares before its first game, which takes minutes.
+        // Only the launcher's window can say so.
+        let prepares = !finished && status["total"].as_u64().is_some_and(|total| total > 0);
         // Keep the complete process-status, including startupError and any
         // future diagnostics, for exactly one bootstrap of the normal UI.
         self.pending = Some(status);
+        if prepares && self.phase == Phase::Hidden {
+            self.phase = Phase::Opening;
+            return Action::Open;
+        }
         if !finished || self.phase == Phase::Opening {
             return Action::None;
         }
@@ -114,7 +121,7 @@ pub(crate) fn pairing_warning(selected: &std::path::Path) -> Option<String> {
     let mismatch = crate::pcsetup::core_mismatch(selected)?;
     let action = match mismatch.bundled {
         Some(path) => format!("Matching bundled core: {}", path.display()),
-        None => "Choose a matching core in Settings → Launcher → Folders → VODKA REVIVED core.".into(),
+        None => "Choose a matching core in Settings → Launcher → Folders → VODKA core.".into(),
     };
     Some(format!(
         "Core build mismatch: launcher {}, selected {} ({}). Continuing with the selected core. {action}",
@@ -155,7 +162,7 @@ fn act(app: &AppHandle, action: Action) {
                     .keep_hidden_after_error();
                 if keep_hidden {
                     Some(format!(
-                        "VODKA REVIVED could not open the launcher window. The game is still running.\n\n{error:#}"
+                        "VODKA could not open the launcher window. The game is still running.\n\n{error:#}"
                     ))
                 } else {
                     crate::startup_failure(app, error);
@@ -171,10 +178,10 @@ fn act(app: &AppHandle, action: Action) {
         }
         Action::Play => play_saved(app).err(),
         Action::Busy => {
-            Some("VODKA REVIVED is already running or starting. Wait for it to finish.".to_owned())
+            Some("VODKA is already running or starting. Wait for it to finish.".to_owned())
         }
         Action::WrongInstallation => Some(
-            "Another VODKA REVIVED installation is already open. Close it before using this shortcut."
+            "Another VODKA installation is already open. Close it before using this shortcut."
                 .into(),
         ),
         Action::None => None,
@@ -285,6 +292,18 @@ mod tests {
         .unwrap();
         assert!(forwarded().unwrap_err().contains("update"));
         assert_eq!(std::fs::read(path).unwrap(), original);
+    }
+
+    #[test]
+    fn a_long_preparation_brings_the_window_and_a_game_does_not() {
+        let mut session = Session { phase: Phase::Hidden, ..Session::default() };
+        let running = json!({"active": true, "message": "Game running", "done": null, "total": null});
+        assert_eq!(session.observe(running), Action::None);
+        let preparing = json!({"active": true, "message": "Preparing", "done": 64, "total": 25905});
+        assert_eq!(session.observe(preparing.clone()), Action::Open);
+        assert_eq!(session.observe(preparing.clone()), Action::None);
+        assert_eq!(session.take_status(), Some(preparing));
+        assert!(session.phase == Phase::Visible);
     }
 
     #[test]

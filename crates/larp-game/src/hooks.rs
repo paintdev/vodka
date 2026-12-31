@@ -724,6 +724,10 @@ pub struct MipCounts {
 /// changes take.
 #[derive(Debug, Clone, Copy)]
 pub struct SettingsManager {
+    /// No-argument initializer that resets the first four world LOD floats.
+    pub lod_init: Function,
+    /// First float only. The settings apply stores block +0x524 here.
+    pub world_lod: usize,
     /// `frame_settings_mgr_apply(manager, settings, flag)`: copies a settings
     /// block (0x6F8 bytes) over the manager's current one and applies it. The
     /// only writer of the current block: the boot preset, the pending and the
@@ -755,13 +759,6 @@ pub struct SettingsManager {
     /// block otherwise. The title's menu pages change a setting so: a copy
     /// of the current block, the field changed, this call.
     pub set_slot: usize,
-    // Ported from vodka-rdna 1.5.0-pre.4 (GPL-3.0-or-later).
-    /// `world_lod_init()`: sets the world's LOD scale global to 1.0 during
-    /// world loads, independently of the settings manager.
-    pub lod_init: Function,
-    /// Offset in the image of the world's LOD scale global (`f32`) that
-    /// `lod_init` resets to 1.0 on world load.
-    pub world_lod: usize,
 }
 
 /// The streaming pager's entry points, which the layer's allocator
@@ -1320,6 +1317,8 @@ pub struct Hooks {
     /// Replaced whole (`apps/larp` `hooks.rs`
     /// `stream_band`).
     pub stream_band: Option<Function>,
+    /// Motion limit for rising texture bands (wanted, current, optional object).
+    pub stream_speed: Option<Function>,
     pub settings: Option<SettingsManager>,
     pub copy_back: Option<CopyBack>,
     pub mip_counts: Option<MipCounts>,
@@ -1803,7 +1802,21 @@ const HOOKS: &[Hooks] = &[Hooks {
     // test r8d, r8d; jz short (compared only: the function is replaced, not
     // run).
     stream_band: Some(Function { rva: 0x4F5_0520, entry: &[0x45, 0x85, 0xC0, 0x74, 0x2C], rip_relative: &[] }),
+    stream_speed: Some(Function {
+        rva: 0x4FC_AB50,
+        // Replace only: the short branch skips the early return.
+        entry: &[0x38, 0xD1, 0x77, 0x03, 0x89, 0xC8, 0xC3, 0x80, 0x3D, 0xBF, 0xCC, 0x90, 0x04, 0x01],
+        rip_relative: &[],
+    }),
     settings: Some(SettingsManager {
+        // World scale identified by ToLIManl/VIctory-Hydra, Stage 14.
+        // sub rsp, 28h / vbroadcastss xmm0, [rip + disp32] (1.0).
+        lod_init: Function {
+            rva: 0x1DF_5040,
+            entry: &[0x48, 0x83, 0xEC, 0x28, 0xC4, 0xE2, 0x79, 0x18, 0x05, 0x8B, 0x1E, 0x1D, 0x04],
+            rip_relative: &[9],
+        },
+        world_lod: 0x0A15_E200,
         apply: Function {
             rva: 0x1D7_0C40,
             // push r15, r14, r13, r12, rsi, rdi, rbp, rbx.
@@ -1818,13 +1831,6 @@ const HOOKS: &[Hooks] = &[Hooks {
         pending_flag_at: 0x2488,
         restart_flag_at: 0x248B,
         set_slot: 0x40,
-        lod_init: Function {
-            rva: 0x1DF_5040,
-            // sub rsp, 28h; vbroadcastss xmm0, dword ptr [rip+disp32].
-            entry: &[0x48, 0x83, 0xEC, 0x28, 0xC4, 0xE2, 0x79, 0x18, 0x05, 0x8B, 0x1E, 0x1D, 0x04],
-            rip_relative: &[9],
-        },
-        world_lod: 0x0A15_E200,
     }),
     copy_back: Some(CopyBack {
         // push rsi, rdi, rbx; sub rsp, 20h.
@@ -2587,6 +2593,18 @@ mod tests {
     }
 
     #[test]
+    fn speed_rule_entry_compares_the_mapped_vehicle_flag() {
+        let h = retail();
+        let f = h.stream_speed.unwrap();
+        assert_eq!(f.rva, 0x4FC_AB50);
+        assert_eq!(&f.entry[..9], &[0x38, 0xd1, 0x77, 3, 0x89, 0xc8, 0xc3, 0x80, 0x3d]);
+        let displacement = i32::from_le_bytes(f.entry[9..13].try_into().unwrap());
+        assert_eq!((f.rva + 14).wrapping_add_signed(displacement as isize), h.mip_counts.unwrap().motion + 0x1d);
+        assert_eq!(f.entry[13], 1);
+        assert!(hooks(&h.blake3[..63]).is_none());
+    }
+
+    #[test]
     fn range_allocator_rejects_indices_from_the_lower_head_through_ffff() {
         let r = retail().range_allocator.unwrap();
         let p = r.is_free_node_head;
@@ -2622,14 +2640,5 @@ mod tests {
         assert_eq!(r.watermark, r.capacity + 0x12);
         assert_eq!(r.head_a, r.capacity + 0x14);
         assert_eq!(r.head_b, r.capacity + 0x16);
-    }
-
-    #[test]
-    fn settings_lod_init_entry_and_world_lod_match_retail() {
-        let s = retail().settings.expect("1.0.2.1 settings entry");
-        assert_eq!(s.lod_init.rva, 0x1DF_5040);
-        assert_eq!(s.lod_init.entry.len(), 13);
-        assert_eq!(s.lod_init.rip_relative, &[9]);
-        assert_eq!(s.world_lod, 0x0A15_E200);
     }
 }

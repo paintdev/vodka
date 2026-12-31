@@ -13,13 +13,29 @@ pub(crate) use launch::RunningChild;
 mod legacy_config;
 mod paths;
 mod runner;
-pub(crate) use hardware::{detect, primary_display};
+pub(crate) use hardware::detect;
+
+pub(crate) fn primary_display() -> Option<(u32, u32)> {
+    None
+}
+pub(crate) fn displays() -> Vec<crate::displays::Screen> {
+    Vec::new()
+}
 pub(crate) use legacy_config::{accept, candidate, prior, ready};
 pub(crate) use paths::*;
 pub(crate) use runner::*;
 use std::{path::Path, process::Command};
 pub(crate) fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
     Command::new(path)
+}
+/// Proton keeps no such log.
+pub(crate) fn recorded_crash() -> Option<(String, u64)> {
+    None
+}
+
+/// WHEA-Logger is Windows-only.
+pub(crate) fn recent_hardware_errors() -> bool {
+    false
 }
 pub(crate) fn run_nvprofile_elevated(_: &Path, _: &Path) -> bool {
     false
@@ -54,7 +70,7 @@ pub(crate) fn host_facts(
         "installCompiler",
         "releases",
     ];
-    f.required_checks = vec!["gamefiles", "shaders", "setup"];
+    f.required_checks = vec!["gamefiles", "shaders", "shader-folder", "setup"];
     f.runner_choices = vec!["proton", "wine"];
     f.default_pins = Options::default().pins;
     f.pickers = vec![

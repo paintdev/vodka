@@ -29,10 +29,10 @@ export const pathFields: PathFieldMeta[] = [
   },
   {
     key: 'larpExe',
-    label: 'VODKA REVIVED core',
-    shortLabel: 'VODKA REVIVED core',
+    label: 'VODKA core',
+    shortLabel: 'VODKA core',
     ext: 'exe',
-    help: 'Path to the VODKA REVIVED core',
+    help: 'Path to the VODKA core',
   },
   {
     key: 'dataDir',
@@ -60,11 +60,11 @@ export const pathFields: PathFieldMeta[] = [
     shortLabel: 'Shaders',
     optional: true,
     advanced: true,
-    help: 'Leave blank to use bundled shader-replace/',
+    help: 'For shader mods only. Leave blank for normal play.',
   },
 ]
 
-export type LaunchControlType = 'segmented' | 'select' | 'toggle' | 'integer' | 'decimal' | 'dll'
+export type LaunchControlType = 'segmented' | 'select' | 'toggle' | 'integer' | 'decimal' | 'text' | 'dll'
 
 export interface LaunchFieldMeta {
   key: keyof LaunchOptions
@@ -93,15 +93,22 @@ export const launchFields: LaunchFieldMeta[] = [
     ],
   },
   {
+    key: 'renderer',
+    label: 'Renderer',
+    description: 'Native draws straight from the game’s own data, which can give more FPS. It needs Windows 11 24H2 and works best with Resizable BAR. HDR, Ray Reconstruction, Neural Rendering, FSR, XeSS and mods do not work with it yet, and some other settings have no effect. Your saves are backed up before it starts.',
+    control: 'segmented',
+    choices: [['normal', 'Normal'], ['native', 'Native']],
+  },
+  {
     key: 'useMfgUnlocker',
     label: 'Frame generation unlocker',
     description: 'Enables DLSS Frame Generation on RTX 20/30 when DLSS INT8 is off and unlocks 3×/4× Multi Frame Generation on RTX 40. RTX 40 at 2× and all RTX 50 modes work without it.',
     control: 'toggle',
   },
   {
-    key: 'perfOverlay',
-    label: 'Performance overlay',
-    description: 'Show the performance overlay when the game starts.',
+    key: 'resizableBar',
+    label: 'Resizable BAR',
+    description: 'Lets the processor write straight into the graphics card’s memory. Turn it off if the game crashes or stutters with it.',
     control: 'toggle',
   },
   {
@@ -219,15 +226,29 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'gameDisplay',
+    label: 'Game display',
+    description: 'If the chosen display is disconnected, the game opens on the primary display.',
+    control: 'select',
+    // The connected displays follow (gameDisplayOptions).
+    choices: [['last', 'Last used'], ['primary', 'Primary display']],
+  },
+  {
     key: 'skipIntro',
     label: 'Skip Intro Movies',
     description: '',
     control: 'toggle',
   },
   {
+    key: 'steadierSound',
+    label: 'Steadier sound',
+    description: 'Decodes sound up to 150 ms ahead and uses Windows audio scheduling to reduce crackling. Custom settings take priority.',
+    control: 'toggle',
+  },
+  {
     key: 'weatherFix',
     label: 'Dynamic Weather Fix (Experimental)',
-    description: 'Try this if the weather stops changing.',
+    description: 'Try this if the weather stops changing. Turn it off for the hurricane mission or the mission may stop progressing.',
     control: 'toggle',
   },
   {
@@ -239,7 +260,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'asyncCompute',
     label: 'Async Compute Queue',
-    description: 'Boosts GPU performance. Turn off if your driver crashes.',
+    description: 'Runs some GPU work in parallel. Takes effect only with 5 rendering threads. Turn off if the graphics driver crashes.',
     control: 'toggle',
   },
   {
@@ -253,6 +274,12 @@ export const launchFields: LaunchFieldMeta[] = [
     key: 'gpuCrashDiagnostics',
     label: 'GPU crash details',
     description: 'Logs extra crash info for bug reports. Slightly lowers FPS.',
+    control: 'toggle',
+  },
+  {
+    key: 'gpuCrashAuto',
+    label: 'Crash details after a graphics failure',
+    description: 'After a graphics failure, the next runs record light crash details. This stops after three clean runs.',
     control: 'toggle',
   },
   {
@@ -270,10 +297,29 @@ export const launchFields: LaunchFieldMeta[] = [
   },
   {
     key: 'dlssPreset',
-    label: 'DLSS model preset',
+    label: 'DLSS SR preset',
     description: 'Changes how DLSS rebuilds the image. Leave on Auto if unsure.',
     control: 'select',
-    choices: [['default', 'Auto'], ...pairChoices('M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A')],
+    choices: [
+      ['default', 'Auto'],
+      ['M', 'M · Transformer Gen 2'],
+      ['L', 'L · Transformer Gen 2'],
+      ['K', 'K · Transformer Gen 1'],
+      ['J', 'J · Transformer Gen 1'],
+    ],
+  },
+  {
+    key: 'rrPreset',
+    label: 'DLSS RR preset',
+    description: 'Ray Reconstruction replaces Super Resolution. Auto requests F and falls back to E on older drivers.',
+    control: 'select',
+    choices: [
+      ['auto', 'Auto'],
+      ['F', 'F · Transformer Gen 2'],
+      ['E', 'E · Transformer Gen 1'],
+      ['D', 'D · Transformer Gen 1'],
+      ['default', 'NVIDIA default'],
+    ],
   },
   {
     key: 'dlssInt8',
@@ -340,6 +386,12 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'dll',
   },
   {
+    key: 'customEnv',
+    label: 'Environment variables',
+    description: 'For troubleshooting. Extra LARP_ variables for the game, with a semicolon between two of them. Some make the next start prepare shaders again.',
+    control: 'text',
+  },
+  {
     key: 'ultimateEdition',
     label: 'Ultimate Edition',
     description: 'Enable if you own this edition.',
@@ -395,6 +447,35 @@ export const autoCenterOptions: SegmentedOption[] = [
   { value: 'on', label: 'Stock' },
 ]
 
+/** Keyboard gas ramp, in milliseconds. `0` keeps full throttle the moment W is pressed. */
+export const gasRampOptions: SegmentedOption[] = [
+  { value: '0', label: 'Off' },
+  { value: '300', label: '300 ms' },
+  { value: '500', label: '500 ms' },
+  { value: '700', label: '700 ms' },
+  { value: '1000', label: '1000 ms' },
+  { value: '1500', label: '1500 ms' },
+]
+
+/** The step the launcher and F10 mark as recommended. The default stays off. */
+export const recommendedGasRamp = '700'
+
+/** The gas ramp choices with the recommended one marked, in the player's language. */
+export function gasRampChoices(recommendedLabel: string): SegmentedOption[] {
+  return gasRampOptions.map(option =>
+    option.value === recommendedGasRamp ? { ...option, label: `${option.label} · ${recommendedLabel}` } : option)
+}
+
+/** The option closest to a saved `GasRiseMs`, so a hand-edited value still shows a selection. */
+export function nearestGasRamp(ms: number): string {
+  if (!ms) return '0'
+  let best = gasRampOptions[1]
+  for (const option of gasRampOptions.slice(2)) {
+    if (Math.abs(Number(option.value) - ms) < Math.abs(Number(best.value) - ms)) best = option
+  }
+  return best.value
+}
+
 // This changes how on-foot bindings are interpreted. It has no key capture.
 export const autoPadLayoutControl = {
   key: 'autoPadLayout',
@@ -418,6 +499,7 @@ export const keybindGroups: KeybindGroupMeta[] = [
     title: 'Vehicles and aircraft',
     actions: [
       { key: 'Horn', label: 'Horn', pad: 'LS', description: '' },
+      { key: 'Nitro', label: 'Nitro', pad: 'LS', description: 'Hold for nitro in cars that have it. While you drive, the key does nothing else.' },
       { key: 'Handbrake', label: 'Handbrake', pad: 'Car A', description: 'Car handbrake while driving; Space stays Jump on foot and boats.' },
       { key: 'AircraftYawLeft', label: 'Aircraft yaw left', pad: 'Air X', description: 'Rudder yaw left while flying planes, helicopters, or blimps (Q by default).' },
       { key: 'AircraftYawRight', label: 'Aircraft yaw right', pad: 'Air B', description: 'Rudder yaw right while flying planes, helicopters, or blimps (E by default).' },
@@ -481,7 +563,10 @@ export const keybindGroups: KeybindGroupMeta[] = [
 /** Display settings, including the in-game overlay. */
 export const graphicsTabFields: string[] = [
   'console',
+  'renderer',
+  'resizableBar',
   'display_mode',
+  'gameDisplay',
   'hdr',
   'hdr_peak_brightness',
   'hdr_black_level',
@@ -496,9 +581,13 @@ export const graphicsTabFields: string[] = [
   'frame_rate',
   'frame_pacing',
   'gamma',
-  'perfOverlay',
+  'perf_overlay',
   'panel_scale',
+  'panel_position',
+  'overlay_opacity',
   'panel_key',
+  'menu_key',
+  'first_person_key',
   'perf_alerts',
   'hidePipelineBanner',
 ]
@@ -508,6 +597,113 @@ export const hdrSliderFields: string[] = ['hdr_peak_brightness', 'hdr_black_leve
 
 /** Controller settings. */
 export const dualsenseFields: string[] = ['dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics']
+
+/** What each button presses during gameplay. */
+export const remapFields: string[] = [
+  'controller_remap_cross', 'controller_remap_circle', 'controller_remap_square', 'controller_remap_triangle',
+  'controller_remap_l1', 'controller_remap_r1', 'controller_remap_l2', 'controller_remap_r2',
+  'controller_remap_l3', 'controller_remap_r3',
+  'controller_remap_up', 'controller_remap_down', 'controller_remap_left', 'controller_remap_right',
+  'controller_remap_options', 'controller_remap_touchpad_click',
+]
+
+/** Where the player is, for which buttons an action is done with: each seat
+ * the game tells apart has its own, as in F10. Swimming is on foot. */
+export type RemapSet = 'foot' | 'drive' | 'boat' | 'fly' | 'drone'
+export const remapSets: RemapSet[] = ['foot', 'drive', 'boat', 'fly', 'drone']
+
+/** The options of a set's buttons, in the order of remapFields. */
+export function remapFieldsOf(set: RemapSet): string[] {
+  return set === 'foot' ? remapFields : remapFields.map(key => key.replace('controller_remap_', `controller_remap_${set}_`))
+}
+
+/** Every set's options. */
+export const allRemapFields: string[] = remapSets.flatMap(remapFieldsOf)
+
+/** A row of the Controller tab: an action, the set it is done in (none: every
+ * set alike) and its button by default, a place in remapFields. As F10 has them. */
+export type PadAction = { label: string; about: string; set: RemapSet | null; button: number }
+
+const pad = (label: string, set: RemapSet | null, button: number, about: string): PadAction => ({ label, set, button, about })
+
+export const padActions: PadAction[] = [
+  pad('Sprint / Confirm', 'foot', 0, 'Sprint on foot, swim faster and confirm.'),
+  pad('Jump / Climb', 'foot', 2, 'Jump and climb on foot.'),
+  pad('Crouch', 'foot', 8, 'Crouch on foot.'),
+  pad('Look behind', 'foot', 9, 'Look behind on foot.'),
+  pad('Enter vehicle', 'foot', 3, 'Get into a vehicle.'),
+  pad('Interact', 'foot', 13, 'Interact, and the partner menu.'),
+  pad('D-pad left', 'foot', 12, 'The left contextual action on foot.'),
+  pad('Fire', 'foot', 7, 'Fire or attack.'),
+  pad('Aim', 'foot', 6, 'Aim.'),
+  pad('Reload / Cancel', 'foot', 1, 'Reload, cancel and melee.'),
+  pad('Weapon wheel', 'foot', 4, 'Hold it for the weapon wheel.'),
+  pad('Take cover', 'foot', 5, 'Take cover.'),
+  pad('Accelerate', 'drive', 7, 'Accelerate in a car or on a bike.'),
+  pad('Brake', 'drive', 6, 'Brake in a car or on a bike.'),
+  pad('Handbrake', 'drive', 0, 'The handbrake.'),
+  pad('Horn', 'drive', 8, 'The horn.'),
+  pad('Fire from vehicle', 'drive', 5, 'Fire from a car or a bike.'),
+  pad('Weapon wheel', 'drive', 4, 'Hold it for the weapon wheel while driving.'),
+  pad('Look behind', 'drive', 9, 'Look behind while driving.'),
+  pad('Radio', 'drive', 12, 'The radio.'),
+  pad('Headlights', 'drive', 13, 'The headlights.'),
+  pad('Exit vehicle', 'drive', 3, 'Get out of a car or off a bike.'),
+  pad('Throttle / Accelerate', 'fly', 7, 'Throttle in a plane, a helicopter or a blimp.'),
+  pad('Yaw left', 'fly', 2, 'Turn the nose left.'),
+  pad('Yaw right', 'fly', 1, 'Turn the nose right.'),
+  pad('Fire', 'fly', 5, "Fire the aircraft's weapons."),
+  pad('Landing gear', 'fly', 8, 'Raise and lower the landing gear.'),
+  pad('Exit aircraft', 'fly', 3, 'Get out of the aircraft.'),
+  pad('Drone up', 'drone', 7, 'Fly a drone up. Drones have their own buttons.'),
+  pad('Drone down', 'drone', 6, 'Fly a drone down. Drones have their own buttons.'),
+  pad('Accelerate', 'boat', 7, 'Accelerate a boat.'),
+  pad('Brake', 'boat', 6, 'Brake a boat.'),
+  pad('Boat jump', 'boat', 2, 'Jump with a boat.'),
+  pad('Horn', 'boat', 8, "The boat's horn."),
+  pad('Fire from boat', 'boat', 5, 'Fire from a boat.'),
+  pad('Look behind', 'boat', 9, 'Look behind in a boat.'),
+  pad('Exit boat', 'boat', 3, 'Get out of the boat.'),
+  pad('Swim faster', 'foot', 0, 'Swim faster. The same button as Sprint / Confirm on foot.'),
+  pad('Phone', null, 10, 'Open the phone. Up in menus. In every seat.'),
+  pad('Quick navigation', null, 11, 'Hold it for quick navigation. In every seat.'),
+  pad('Map', null, 15, 'Open the map. In every seat.'),
+  pad('Pause menu', null, 14, 'Open the pause menu. In every seat.'),
+]
+
+/** The row key of padActions' `at`. */
+export const padKey = (at: number): string => 'pad:' + at
+/** The action of a row key, if it is one. */
+export function padActionOf(key: string): PadAction | undefined {
+  return key.startsWith('pad:') ? padActions[Number(key.slice(4))] : undefined
+}
+
+const padKeys = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, at) => padKey(from + at))
+
+/** Said under the section of flying. */
+export const flyingNote = 'Aircraft bumper yaw (Controls) puts yaw on L1/R1, fire on Cross and the weapon wheel on Square.'
+
+/** Said under the section of boats and swimming. */
+export const swimmingNote = 'Swimming uses your On foot buttons. Changing one here changes it on foot too.'
+
+/** What the DualSense Edge's back buttons press: off, or a button. */
+export const edgeFields: string[] = [
+  'controller_edge_left_paddle', 'controller_edge_right_paddle', 'controller_edge_left_fn', 'controller_edge_right_fn',
+]
+
+export type SettingGroup = { label: string; keys: string[]; note?: string }
+
+/** The Controller buttons page, as F10's Controller tab: the actions in its
+ * groups and order, then the Edge's back buttons. */
+export const controllerGroups: SettingGroup[] = [
+  { label: 'On foot', keys: padKeys(0, 6) },
+  { label: 'Combat', keys: padKeys(7, 11) },
+  { label: 'Driving', keys: padKeys(12, 21) },
+  { label: 'Flying', keys: padKeys(22, 29), note: flyingNote },
+  { label: 'Boats and swimming', keys: padKeys(30, 37), note: swimmingNote },
+  { label: 'Phone and menus', keys: padKeys(38, 41) },
+  { label: 'DualSense Edge', keys: edgeFields },
+]
 
 /** Response of each controller stick (applied live). */
 export const stickFields: string[] = [
@@ -531,7 +727,7 @@ export const postfxFields: string[] = [
 ]
 
 /** World detail & population: lower to cut CPU load in the city (applied live). */
-export const worldFields: string[] = ['texture_detail', 'texture_sharpness', 'anisotropic_filtering', 'full_reflections', 'draw_scale', 'crowd_density', 'traffic_density']
+export const worldFields: string[] = ['texture_detail', 'texture_sharpness', 'anisotropic_filtering', 'full_reflections', 'shadow_smoothing', 'draw_scale', 'crowd_density', 'traffic_density']
 
 export const neuralRenderingFields = [
   'neural_rendering',
@@ -550,6 +746,9 @@ export const upscalingTabFields: string[] = [
   'upscaler',
   'upscaler_mode',
   'ray_reconstruction',
+  'raw_reflections',
+  'rrPreset',
+  'dlssPreset',
   ...neuralRenderingFields,
   'upscaler_sharpening',
   'frame_generation',
@@ -561,19 +760,19 @@ export const upscalingTabFields: string[] = [
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
-export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix', 'rainFix']
+export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'steadierSound', 'weatherFix', 'rainFix']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
 export const advancedEngineFields: string[] = [
   'rain_fix',
-  'dlssPreset',
   'dlssInt8',
   'upscaler_sharpener',
   'asyncCompute',
   'prepareMode',
   'lazyPipelines',
   'gpuCrashDiagnostics',
+  'gpuCrashAuto',
   'subrenderWorkers',
   'mipBias',
   'streamBudget',
@@ -591,8 +790,9 @@ export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition
 
 /** Friendly player-facing description overrides for common settings.ini fields. */
 export const friendlyDescriptions: Record<string, string> = {
+  perf_overlay: 'Show the performance overlay when the game starts.',
   perf_alerts: 'Auto warns when memory or shader compilation slows the game. Always shows what limits FPS. F11 dismisses a warning.',
-  first_person: 'First-person camera on foot and in vehicles. Press F7 to toggle.',
+  first_person: 'Everywhere, or only while you are in a vehicle. Press F7 to toggle.',
   first_person_fov: 'Wider or narrower camera view in first person.',
   rain_fix: 'Overrides Rain Fix live in game (Auto follows launcher).',
   display_mode: 'Press Alt+Enter to switch between windowed and borderless.',
@@ -607,6 +807,7 @@ export const friendlyDescriptions: Record<string, string> = {
   upscaler: '',
   upscaler_mode: 'Higher quality looks sharper. Performance gives more FPS.',
   ray_reconstruction: 'Uses AI to make ray-traced reflections and shadows cleaner.',
+  raw_reflections: 'Sharper, fuller reflections, especially on water. Costs some FPS. Needs DLSS with Ray Reconstruction, and both stay on while raw reflections run. If a fault ends them early, most of the FPS cost stays until you restart the game. Restart required.',
   neural_rendering: 'Experimental AI lighting boost for RTX GPUs. Heavy on FPS and VRAM.',
   neural_rendering_scale: 'Lower values boost FPS with softer AI lighting.',
   neural_rendering_passes: 'Stacks multiple DLSS 5 passes per frame. 2× and 3× deepen the look but cost more GPU time and VRAM (capped at 1× on 8 GB GPUs).',
@@ -626,6 +827,7 @@ export const friendlyDescriptions: Record<string, string> = {
   frame_warp_reach: 'Max camera shift per frame. Above 1.9 deg may blur screen edges.',
   texture_detail: 'Lower this if you run out of VRAM.',
   texture_sharpness: 'Sharp keeps fine detail when upscaling. Choose Soft if metal grating or fabric shimmers. Off looks blurrier.',
+  shadow_smoothing: 'Softens the grainy edges of ray-traced lamp shadows. Costs some FPS.',
   anisotropic_filtering: 'Keeps roads, floors and walls sharp when seen at a low angle. Off uses the game’s own, lower levels. After a change, the next start prepares some shaders again.',
   full_reflections: 'Reflections in water and glass look sharper. Costs some FPS.',
   decoration_resolution_shift: 'Controls tattoo and decal sharpness (0 = full, 3 = 1/8). Restart required.',
@@ -639,8 +841,12 @@ export const friendlyDescriptions: Record<string, string> = {
   draw_scale: 'Lower this to show fewer distant objects and improve FPS.',
   crowd_density: 'Fewer pedestrians can improve FPS in busy areas.',
   traffic_density: 'Fewer vehicles can improve FPS in busy areas.',
+  menu_key: 'Open or close settings. Reset to restore F10.',
+  first_person_key: 'Choose Off to free F7 for another action.',
   panel_key: 'Cycle the performance overlay between Off, Simple and Full. Choose Off to disable the shortcut.',
   panel_scale: 'Resize the performance overlay and its text.',
+  panel_position: 'Choose where on the screen to show the performance overlay.',
+  overlay_opacity: 'Lower values show more of the game behind the performance overlay, settings and notices. Text stays solid.',
   left_stick_sensitivity: 'Adjusts left stick speed. Below 100% caps movement speed.',
   left_stick_curve: 'Quadratic gives finer precision on small stick movements.',
   right_stick_sensitivity: 'Adjusts right stick speed. Below 100% caps turn speed.',
@@ -675,8 +881,8 @@ export interface SegmentedOption {
 // Keep their distinct write values. Other off/on definitions also expose Auto.
 export const titleSwitchOff: Partial<Record<string, string>> = {
   hdr: 'default',
-  first_person: 'off',
   ray_reconstruction: 'off',
+  raw_reflections: 'off',
   full_reflections: 'off',
   neural_rendering: 'off',
   frame_warp: 'off',
@@ -694,6 +900,11 @@ const stickCurveOptions: SegmentedOption[] = [
 ]
 
 export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
+  first_person: [
+    { value: 'off', label: 'Off', matches: ['default', 'off'] },
+    { value: 'on', label: 'Everywhere' },
+    { value: 'vehicles', label: 'In vehicles' },
+  ],
   left_stick_curve: stickCurveOptions,
   right_stick_curve: stickCurveOptions,
   display_mode: [
@@ -703,10 +914,16 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
   frame_rate: [
     { value: 'default', label: 'Auto' },
     { value: '20', label: '20' },
+    { value: '25', label: '25' },
     { value: '30', label: '30' },
     { value: '40', label: '40' },
     { value: '60', label: '60' },
     { value: '120', label: '120' },
+  ],
+  perf_overlay: [
+    { value: 'off', label: 'Off', matches: ['default', 'off'] },
+    { value: 'simple', label: 'Simple' },
+    { value: 'full', label: 'Full' },
   ],
   perf_alerts: [
     { value: 'auto', label: 'Auto', matches: ['default', 'auto'] },
@@ -811,6 +1028,10 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'default', label: 'On', matches: ['default', 'on'] },
     { value: 'off', label: 'Off' },
   ],
+  shadow_smoothing: [
+    { value: 'default', label: 'On', matches: ['default', 'on'] },
+    { value: 'off', label: 'Off' },
+  ],
   taa: [
     { value: 'default', label: 'Auto' },
     { value: '0', label: 'Off' },
@@ -893,6 +1114,7 @@ export const icons = {
   chat: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.8 3.6A1.4 1.4 0 0 1 3.2 2.2h6.2a1.4 1.4 0 0 1 1.4 1.4v3.8a1.4 1.4 0 0 1-1.4 1.4H5.6L3.2 10.6V8.8A1.4 1.4 0 0 1 1.8 7.4V3.6Z"/><path d="M12.6 5.6h.2a1.4 1.4 0 0 1 1.4 1.4v3.6a1.4 1.4 0 0 1-1.4 1.4v1.8l-2.4-1.8H7.8a1.4 1.4 0 0 1-1.3-.9"/></svg>`,
   discord: `<svg viewBox="0 0 127.14 96.36" fill="currentColor" aria-hidden="true"><path d="M107.7 8.07A105.15 105.15 0 0 0 81.47 0a72.06 72.06 0 0 0-3.36 6.83 97.68 97.68 0 0 0-29.11 0A72.37 72.37 0 0 0 45.64 0a105.89 105.89 0 0 0-26.25 8.09C2.79 32.65-1.71 56.6.54 80.21a105.73 105.73 0 0 0 32.17 16.15 77.7 77.7 0 0 0 6.89-11.11 68.42 68.42 0 0 1-10.85-5.18c.91-.66 1.8-1.34 2.66-2a75.57 75.57 0 0 0 64.32 0c.87.71 1.76 1.39 2.66 2a68.68 68.68 0 0 1-10.87 5.19 77 77 0 0 0 6.89 11.1 105.25 105.25 0 0 0 32.19-16.14c2.64-27.38-4.51-51.11-18.9-72.15ZM42.45 65.69C36.18 65.69 31 60 31 53s5-12.74 11.43-12.74S54 46 53.89 53s-5.05 12.69-11.44 12.69Zm42.24 0C78.41 65.69 73.25 60 73.25 53s5-12.74 11.44-12.74S96.23 46 96.12 53s-5.04 12.69-11.43 12.69Z"/></svg>`,
   github: `<svg viewBox="0 0 98 96" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M48.854 0C21.839 0 0 22 0 49.217c0 21.756 13.993 40.172 33.405 46.69 2.427.49 3.316-1.059 3.316-2.362 0-1.141-.08-5.052-.08-9.127-13.59 2.934-16.42-5.867-16.42-5.867-2.184-5.704-5.42-7.17-5.42-7.17-4.448-3.015.324-3.015.324-3.015 4.934.326 7.523 5.052 7.523 5.052 4.367 7.496 11.404 5.378 14.235 4.074.404-3.178 1.699-5.378 3.074-6.6-10.839-1.141-22.243-5.378-22.243-24.283 0-5.378 1.94-9.778 5.014-13.2-.485-1.222-2.184-6.275.486-13.038 0 0 4.125-1.304 13.426 5.052a46.97 46.97 0 0 1 12.214-1.63c4.125 0 8.33.571 12.213 1.63 9.302-6.356 13.427-5.052 13.427-5.052 2.67 6.763.97 11.816.485 13.038 3.155 3.422 5.015 7.822 5.015 13.2 0 18.905-11.404 23.06-22.324 24.283 1.78 1.548 3.316 4.481 3.316 9.126 0 6.6-.08 11.897-.08 13.526 0 1.304.89 2.853 3.316 2.364 19.412-6.52 33.405-24.935 33.405-46.691C97.707 22 75.788 0 48.854 0z"/></svg>`,
+  external: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 5h11v11M19 5 5 19"/></svg>`,
   winMin: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M3.5 8.5h9"/></svg>`,
   winMax: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1"/></svg>`,
   winRestore: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" aria-hidden="true"><rect x="3.2" y="5" width="7.8" height="7.8" rx="1"/><path d="M5.5 5V3.8a1 1 0 0 1 1-1h5.8a1 1 0 0 1 1 1v5.8a1 1 0 0 1-1 1H11"/></svg>`,
@@ -903,7 +1125,7 @@ export const icons = {
 // verified memory budgets for the output that the game actually creates.
 const seriesSNative = new Set(['1280x720', '1280x800', '1664x936', '1680x1050', '1920x1080', '1920x1200', '2560x1440'])
 
-type Display = Pick<Hardware, 'displayWidth' | 'displayHeight'>
+type Display = Pick<Hardware, 'displayWidth' | 'displayHeight' | 'fixedSize'>
 
 const fallbackResolutions = [
   '5120x2160', '5120x1440', '3840x2400', '3840x2160', '3840x1600', '3840x1080',
@@ -964,10 +1186,11 @@ const autoSizes = [
   '1920x1080', '1680x1050', '1664x936', '1280x800', '1280x720',
 ]
 
-// Same result as hardware::auto_output: Ultrawide fills the display at its own
-// size; with it off, wide displays use 16:9 modes. Other displays keep their aspect preference.
+// Same result as hardware::auto_output: Ultrawide uses the size uw-options.ini
+// sets or fills the display at its own size, otherwise choices are ranked in descending pixel count.
 export function outputSize(profile: string, resolution: string, display?: Display, ultrawide = false): string {
   if (resolution !== 'default') return resolution
+  if (ultrawide && display?.fixedSize) return display.fixedSize.join('x')
   const { displayWidth: width, displayHeight: height } = display ?? {}
   const x = profile === 'series-x'
   if (width == null || height == null) return x ? '3840x2160' : '1920x1080'
@@ -981,6 +1204,19 @@ export function outputSize(profile: string, resolution: string, display?: Displa
     largest ??= size
   }
   return largest ?? '1280x720'
+}
+
+/** Why this PC cannot use the native renderer, as far as the launcher knows. The renderer itself checks the card before it prepares anything. */
+export function nativeBlocked(hw?: { arch: string; os: string } | null): string {
+  if (hw?.arch === 'rdna2') return 'Native does not work on Radeon RX 6000 cards yet. The game crashes right after it starts.'
+  const build = Number(/\b10\.0\.(\d+)/.exec(hw?.os ?? '')?.[1])
+  return build && build < 26100 ? 'Native needs Windows 11 24H2 or newer.' : ''
+}
+
+/** 621.47 for 32.0.16.2147, or 0. */
+export function nvidiaDriver(version?: string): number {
+  const digits = /^\d+\.\d+\.(\d+)\.(\d+)$/.exec(version ?? '')
+  return digits ? Number((digits[1] + digits[2].padStart(4, '0')).slice(-5)) / 100 : 0
 }
 
 export function fitBadges(key: string, launch: LaunchOptions, display?: Display): string[] {
@@ -1030,7 +1266,7 @@ export function renderDimensions(profile: string, resolution: string, mode: stri
 
 // Use the backend's discrete choices. Population steps are intentionally uneven.
 export const percentageKeys = new Set([
-  'draw_scale', 'crowd_density', 'traffic_density', 'panel_scale', 'left_stick_sensitivity', 'right_stick_sensitivity', 'color_filter',
+  'draw_scale', 'crowd_density', 'traffic_density', 'panel_scale', 'overlay_opacity', 'left_stick_sensitivity', 'right_stick_sensitivity', 'color_filter',
 ])
 
 export function percentageSlider(choices: string[], value: string, fallback = '100%') {

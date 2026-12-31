@@ -202,22 +202,48 @@ pub fn installed() -> bool {
     BASE.load(Ordering::Acquire) != 0
 }
 
-/// Installs the look hook if mouse and keyboard is on (`bindings.ini`), its
-/// `NativeAim` not off and the image (`blake3_hex`) is [`BUILD`]. Call
-/// before the title runs.
-pub fn install_for(blake3_hex: &str, base: usize) {
+/// Publishes the title's screens if its image (`blake3_hex`) is [`BUILD`]:
+/// what [`install_for`] does first, without a hook.
+pub(crate) fn set_screens(blake3_hex: &str, base: usize) {
     SCREENS.store(if blake3_hex == BUILD { base } else { 0 }, Ordering::Release);
-    let Some(aim) = crate::modules::gameinput::aim_settings() else { return };
-    if !aim.native {
-        tracing::info!("mouse aiming: through the right stick (NativeAim = 0)");
-        return;
+}
+
+/// Installs what the mouse and the touchpad need of the title, if its image
+/// (`blake3_hex`) is [`BUILD`]: the look hook if mouse and keyboard is on
+/// (`bindings.ini`) and its `NativeAim` not off; with mouse and keyboard off,
+/// the map's hooks for the pad's touchpad. Call before the title runs.
+pub fn install_for(blake3_hex: &str, base: usize) {
+    set_screens(blake3_hex, base);
+    let aim = crate::modules::gameinput::aim_settings();
+    match &aim {
+        None => {}
+        Some(aim) if !aim.native => tracing::info!("mouse aiming: through the right stick (NativeAim = 0)"),
+        Some(_) if blake3_hex != BUILD => {
+            tracing::info!("mouse aiming: through the right stick (no look hook for this build)");
+        }
+        // SAFETY: the image of [`BUILD`] at `base`, before the title runs.
+        Some(aim) => unsafe { install(base, aim.sensitivity, aim.invert_y, aim.menus) },
     }
-    if blake3_hex != BUILD {
-        tracing::info!("mouse aiming: through the right stick (no look hook for this build)");
-        return;
+    if aim.is_none() && blake3_hex == BUILD {
+        let truekeys = crate::runtime::image_path(base).is_some_and(|exe| exe.parent().is_some_and(truekeys_in));
+        if truekeys {
+            tracing::info!("map: the touchpad is off on the map because TrueKeys is installed");
+        } else {
+            // SAFETY: the image of [`BUILD`] at `base`, before the title runs.
+            unsafe { install_map(base, false) };
+        }
     }
-    // SAFETY: the image of [`BUILD`] at `base`, before the title runs.
-    unsafe { install(base, aim.sensitivity, aim.invert_y, aim.menus) };
+}
+
+/// TrueKeys is installed in the game's folder, as the launcher tells: it
+/// changes the same code of the title. A manual uninstall can leave its files,
+/// but then both loaders are the same.
+fn truekeys_in(game: &std::path::Path) -> bool {
+    let loader = |name: &str| std::fs::read(game.join(name)).ok().filter(|bytes| !bytes.is_empty());
+    game.join("truekeys.ini").is_file()
+        && loader("amd_fidelityfx_loader_xbox_original.dll")
+            .zip(loader("amd_fidelityfx_loader_xbox.dll"))
+            .is_some_and(|(original, active)| original != active)
 }
 
 /// Installs the look hook: `base` the title's image, of [`BUILD`];
@@ -238,6 +264,8 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
         }
     };
     AFTER.store(stub, Ordering::Relaxed);
+    // Direct callers of install also supply a verified image.
+    SCREENS.store(base, Ordering::Release);
     BASE.store(base, Ordering::Release);
     // SAFETY: the caller's promise; `hook_entry` compares the prologue first.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
@@ -278,7 +306,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     };
     // SAFETY: the stub's return-address slot.
     unsafe { *slot = ret };
-    // Check if GTA VI's own `look_pull` disabled camera look on this block:
+    // Check if the game's own `look_pull` disabled camera look on this block:
     // `0x140a050a6` zeroes heading/pitch when `[block + 0x34c] == 0`, and
     // `0x140e4e51a`/`0x140e4e52c` multiply heading/pitch by `[block + 0x20..+0x28]`
     // and `[block + 0x30..+0x38]`. When disabled, never inject 1:1 mouse deltas
@@ -321,7 +349,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: these are the two look scales in the live LookInputBlock.
     let zoom = |at: usize| {
         let z = unsafe { (block as *const u8).add(at).cast::<f32>().read_unaligned() };
-        sanitize_zoom_scale(z)
+        if z.is_finite() && (0.02..=2.0).contains(&z) { z } else { 1.0 }
     };
     let (sx, sy) = (zoom(0x30), zoom(0x34));
     let inv_y = INVERT_Y.load(Ordering::Relaxed);
@@ -348,21 +376,6 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             (block as *mut u8).add(0x94).write(1);
         }
     });
-}
-
-/// Valid range for `LookInputBlock` per-axis zoom scale (`+0x30` / `+0x34`).
-/// Lowered from `0.02` to `1e-4` so high-zoom sniper optics do not snap back to
-/// `1.0` (>50x jump) while still rejecting zero, negative, NaN, Inf, and `> 2.0` (#1443).
-const ZOOM_SCALE_MIN: f32 = 1e-4;
-const ZOOM_SCALE_MAX: f32 = 2.0;
-
-#[inline]
-fn sanitize_zoom_scale(z: f32) -> f32 {
-    if z.is_finite() && (ZOOM_SCALE_MIN..=ZOOM_SCALE_MAX).contains(&z) {
-        z
-    } else {
-        1.0
-    }
 }
 
 /// Decides whether a secondary camera block should reuse the latched delta from
@@ -568,7 +581,9 @@ unsafe extern "system" fn raw_wndproc(
 ) -> isize {
     use windows_sys::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_INPUT};
     if msg == WM_INPUT && captured() {
-        raw_input(lparam);
+        static BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let drain = *BATCH.get_or_init(|| std::env::var("LARP_MOUSE_RAW_BATCH").is_ok_and(|v| v.trim() == "1"));
+        raw_input(lparam, drain);
     }
     // SAFETY: Win32 requires DefWindowProcW on WM_INPUT so the system frees the input buffer.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -1059,7 +1074,7 @@ pub fn window_message(hwnd: *mut std::ffi::c_void, message: u32, lparam: isize) 
         register_raw(hwnd);
     }
     if message == WM_INPUT && captured() {
-        raw_input(lparam);
+        raw_input(lparam, false);
     }
 }
 
@@ -1075,46 +1090,134 @@ fn register_raw(hwnd: *mut std::ffi::c_void) {
     }
 }
 
-fn raw_input(lparam: isize) {
-    use windows_sys::Win32::UI::Input::{
-        GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
-    };
-    let mut buf = [0u64; 8];
-    let mut size = size_of_val(&buf) as u32;
-    // SAFETY: a buffer as large as a mouse's RAWINPUT (48 bytes on x64).
-    let read = unsafe {
-        GetRawInputData(lparam as HRAWINPUT, RID_INPUT, buf.as_mut_ptr().cast(), &mut size, size_of::<RAWINPUTHEADER>() as u32)
-    };
-    if read == u32::MAX || (read as usize) < size_of::<RAWINPUTHEADER>() {
-        return;
-    }
-    // SAFETY: aligned, and at least the header was read.
-    let raw = unsafe { &*(buf.as_ptr() as *const RAWINPUT) };
-    if raw.header.dwType != RIM_TYPEMOUSE {
-        return;
-    }
-    // SAFETY: a mouse's input.
-    let mouse = unsafe { &raw.data.mouse };
-    // Relative motion only (a tablet's absolute positions are left out).
-    if mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16 == 0 {
-        if mouse.lLastX != 0 || mouse.lLastY != 0 {
-            crate::vehicle::note_mouse_motion();
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct MouseBatch {
+    dx: i32,
+    dy: i32,
+    /// Any packet moved the mouse.
+    moved: bool,
+    /// The counts and packets of a real mouse, for the prompts.
+    hand_counts: u32,
+    hand_packets: u32,
+}
+
+impl MouseBatch {
+    /// `injected`: no device is behind the packet, so another program sent it
+    /// (a pad mapped to the mouse).
+    fn add(&mut self, dx: i32, dy: i32, injected: bool) {
+        if dx == 0 && dy == 0 {
+            return;
         }
-        // Require at least 4 raw counts in a single packet so nudging the desk
-        // does not switch live prompts back to keyboard/mouse.
-        if mouse.lLastX.saturating_abs().saturating_add(mouse.lLastY.saturating_abs()) >= 4 {
-            crate::modules::gameinput::note_input(crate::modules::gameinput::LastInput::KeyboardMouse);
+        self.moved = true;
+        if !injected {
+            let counts = dx.unsigned_abs().saturating_add(dy.unsigned_abs());
+            self.hand_counts = self.hand_counts.saturating_add(counts);
+            self.hand_packets = self.hand_packets.saturating_add(1);
         }
+        // Same wrapping sum as AtomicPair::add would have produced per packet.
+        self.dx = self.dx.wrapping_add(dx);
+        self.dy = self.dy.wrapping_add(dy);
+    }
+
+    fn apply(self) {
+        if !self.moved || !captured() {
+            return;
+        }
+        crate::vehicle::note_mouse_motion();
+        // The prompts go to keyboard/mouse once a hand moves the mouse, not
+        // on a desk's knock.
+        crate::modules::gameinput::mouse_moved(self.hand_counts, self.hand_packets);
         if STICK_ROUTED.load(Ordering::Relaxed) {
-            STICK_DELTA.add(mouse.lLastX, mouse.lLastY);
+            STICK_DELTA.add(self.dx, self.dy);
         } else {
             // Serialize the pair of writes with the drain in take_delta.
-            let _guard = larp_gpu::framewarp::active()
-                .then(|| LATCH.lock().unwrap_or_else(|e| e.into_inner()));
-            RAW_DELTA.add(mouse.lLastX, mouse.lLastY, now_us());
-            larp_gpu::framewarp::record_mouse_counts(mouse.lLastX, mouse.lLastY);
+            let _guard = larp_gpu::framewarp::active().then(|| LATCH.lock().unwrap_or_else(|e| e.into_inner()));
+            if self.dx == 0 && self.dy == 0 {
+                // Opposing packets still count as recent motion for a slow frame.
+                RAW_DELTA.last_motion_us.store(now_us(), Ordering::Relaxed);
+            } else {
+                RAW_DELTA.add(self.dx, self.dy, now_us());
+            }
+            larp_gpu::framewarp::record_mouse_counts(self.dx, self.dy);
         }
     }
+}
+
+/// Decode one record without treating a short keyboard or HID packet as RAWINPUT.
+fn add_raw_packet(batch: &mut MouseBatch, bytes: &[u8]) -> Option<usize> {
+    use windows_sys::Win32::UI::Input::{MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTHEADER, RAWMOUSE, RIM_TYPEMOUSE};
+    let header = bytes.get(..size_of::<RAWINPUTHEADER>())?;
+    // SAFETY: complete header, unaligned loads, no borrowed union fields.
+    let header = unsafe { header.as_ptr().cast::<RAWINPUTHEADER>().read_unaligned() };
+    let len = header.dwSize as usize;
+    if len < size_of::<RAWINPUTHEADER>() || len > bytes.len() {
+        return None;
+    }
+    if header.dwType == RIM_TYPEMOUSE {
+        let offset = std::mem::offset_of!(RAWINPUT, data);
+        let payload = bytes[..len].get(offset..offset + size_of::<RAWMOUSE>())?;
+        // SAFETY: this mouse record includes the entire RAWMOUSE payload.
+        let mouse = unsafe { payload.as_ptr().cast::<RAWMOUSE>().read_unaligned() };
+        if mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16 == 0 {
+            batch.add(mouse.lLastX, mouse.lLastY, header.hDevice.is_null());
+        }
+    }
+    Some(len)
+}
+
+// The return value counts records. The size parameter supplies capacity and
+// need not describe the bytes written on a successful call.
+fn add_raw_records(batch: &mut MouseBatch, mut bytes: &[u8], count: u32) -> Option<()> {
+    for _ in 0..count {
+        let len = add_raw_packet(batch, bytes)?;
+        bytes = bytes.get(len.next_multiple_of(8)..)?;
+    }
+    Some(())
+}
+
+/// Only the dedicated mouse window owns every raw message on its thread.
+/// Bound the work per wake so focus changes and the reclaim timer get a turn.
+fn drain_raw_buffer(batch: &mut MouseBatch) {
+    use windows_sys::Win32::UI::Input::{GetRawInputBuffer, RAWINPUTHEADER};
+    #[repr(align(8))]
+    struct Buffer([u8; 64 * 48]);
+    let mut buf = Buffer([0; 64 * 48]);
+    for _ in 0..4 {
+        if !captured() {
+            return;
+        }
+        let mut size = buf.0.len() as u32;
+        // SAFETY: aligned storage for the supplied byte capacity.
+        let count = unsafe {
+            GetRawInputBuffer(buf.0.as_mut_ptr().cast(), &mut size, size_of::<RAWINPUTHEADER>() as u32)
+        };
+        if count == 0 || count == u32::MAX {
+            return;
+        }
+        if add_raw_records(batch, &buf.0, count).is_none() {
+            return;
+        }
+    }
+}
+
+fn raw_input(lparam: isize, drain: bool) {
+    use windows_sys::Win32::UI::Input::{GetRawInputData, HRAWINPUT, RAWINPUTHEADER, RID_INPUT};
+    #[repr(align(8))]
+    struct Packet([u8; 64]);
+    let mut buf = Packet([0; 64]);
+    let mut size = buf.0.len() as u32;
+    // SAFETY: aligned storage and the handle passed with this WM_INPUT.
+    let read = unsafe {
+        GetRawInputData(lparam as HRAWINPUT, RID_INPUT, buf.0.as_mut_ptr().cast(), &mut size, size_of::<RAWINPUTHEADER>() as u32)
+    };
+    let mut batch = MouseBatch::default();
+    if let Some(bytes) = buf.0.get(..read as usize) {
+        let _ = add_raw_packet(&mut batch, bytes);
+    }
+    if drain {
+        drain_raw_buffer(&mut batch);
+    }
+    batch.apply();
 }
 
 /// Whether a HUD component of `hash` shows, in the HUD manager's sorted
@@ -1122,34 +1225,40 @@ fn raw_input(lparam: isize) {
 /// `0x1452295a0` judges it. Missing or unrecognized components return None.
 ///
 /// # Safety
-/// `entries` points at `count` entries of the live table.
+/// `entries` points at `count` entries of the live table. Every read goes
+/// through [`crate::safe_read`] so concurrent title frees never fault.
 unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -> Option<bool> {
     let (mut lo, mut hi) = (0usize, count);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        let entry = entries + (mid * 16) as u64;
-        // SAFETY: inside the table (the caller).
-        let entry_hash = unsafe { (entry as *const u32).read_unaligned() };
+        let entry = usize::try_from(entries.checked_add((mid * 16) as u64)?).ok()?;
+        let entry_hash = crate::safe_read::<u32>(entry)?;
         match entry_hash.cmp(&hash) {
             std::cmp::Ordering::Less => lo = mid + 1,
             std::cmp::Ordering::Greater => hi = mid,
             std::cmp::Ordering::Equal => {
-                // SAFETY: pointers checked before each read.
-                unsafe {
-                    let comp = ((entry + 8) as *const u64).read_unaligned();
-                    if !ptr_ok(comp) {
-                        return None;
-                    }
-                    let vtbl = (comp as *const u64).read_unaligned();
-                    if !ptr_ok(vtbl) || ((vtbl + 0x28) as *const u64).read_unaligned() != (base + HUD_STD_STATE_VFN) as u64 {
-                        return None;
-                    }
-                    if ((comp + 0x3a) as *const u8).read() != 2 || ((comp + 0x38) as *const u16).read_unaligned() != 0 {
-                        return Some(false);
-                    }
-                    let vis = ((comp + 0x34) as *const u32).read_unaligned();
-                    return Some((vis & 2) != 0 || (vis & 1) == 0);
+                let comp = crate::safe_read::<u64>(entry.checked_add(8)?)?;
+                if !ptr_ok(comp) {
+                    return None;
                 }
+                let comp_addr = usize::try_from(comp).ok()?;
+                let vtbl = crate::safe_read::<u64>(comp_addr)?;
+                if !ptr_ok(vtbl) {
+                    return None;
+                }
+                let vtbl_addr = usize::try_from(vtbl).ok()?;
+                if crate::safe_read::<u64>(vtbl_addr.checked_add(0x28)?)?
+                    != (base + HUD_STD_STATE_VFN) as u64
+                {
+                    return None;
+                }
+                if crate::safe_read::<u8>(comp_addr.checked_add(0x3a)?)? != 2
+                    || crate::safe_read::<u16>(comp_addr.checked_add(0x38)?)? != 0
+                {
+                    return Some(false);
+                }
+                let vis = crate::safe_read::<u32>(comp_addr.checked_add(0x34)?)?;
+                return Some((vis & 2) != 0 || (vis & 1) == 0);
             }
         }
     }
@@ -1161,46 +1270,124 @@ unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -
 /// # Safety
 /// `base` is the title's image of [`BUILD`].
 unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
-    // SAFETY: the image's data (the caller), pointers checked.
-    unsafe {
-        let mgr = ((base + UI_HUD_MGR) as *const u64).read_unaligned();
-        if !ptr_ok(mgr) {
-            return None;
-        }
-        let entries = ((mgr + 0x20) as *const u64).read_unaligned();
-        let count = ((mgr + 0x28) as *const u16).read_unaligned() as usize;
-        ((1..=4096).contains(&count) && ptr_ok(entries)).then_some((entries, count))
+    let mgr = crate::safe_read::<u64>(base.checked_add(UI_HUD_MGR)?)?;
+    if !ptr_ok(mgr) {
+        return None;
     }
+    let mgr_addr = usize::try_from(mgr).ok()?;
+    let entries = crate::safe_read::<u64>(mgr_addr.checked_add(0x20)?)?;
+    let count = crate::safe_read::<u16>(mgr_addr.checked_add(0x28)?)? as usize;
+    ((1..=4096).contains(&count) && ptr_ok(entries)).then_some((entries, count))
 }
 
-/// The weapon / equipment / radio wheel shows (and no pause or shop menu).
-pub fn radial_wheel_active() -> bool {
-    let base = BASE.load(Ordering::Acquire);
+/// The weapon / equipment / radio wheel shows at `base` (and no pause or shop menu).
+fn radial_wheel_shown(base: usize) -> bool {
     if base == 0 || map_active() {
         return false;
     }
-    // SAFETY: `BASE` is set only for the image of [`BUILD`].
-    unsafe {
-        let byte = |rva: usize| *((base + rva) as *const u8);
-        if byte(UI_FRONTEND_ACTIVE) != 0
-            || byte(USER_PAUSE) != 0
-            || byte(MENU_PAUSE) != 0
-            || byte(SYS_PAUSE) != 0
-            || ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0
-        {
-            return false;
-        }
-        let Some((entries, count)) = hud_table(base) else { return false };
-        let visible = |hash| hud_comp_visible(base, entries, count, hash).unwrap_or(false);
-        !visible(HUD_PAUSE_MENU) && !visible(HUD_SHOP_MENU) && visible(HUD_QUICK_SELECT)
+    let byte = |rva: usize| base.checked_add(rva).and_then(crate::safe_read::<u8>);
+    if byte(UI_FRONTEND_ACTIVE) != Some(0)
+        || byte(USER_PAUSE) != Some(0)
+        || byte(MENU_PAUSE) != Some(0)
+        || byte(SYS_PAUSE) != Some(0)
+        || base
+            .checked_add(LOCAL_PLAYER)
+            .and_then(crate::safe_read::<u64>)
+            .is_none_or(|player| player == 0)
+    {
+        return false;
     }
+    // SAFETY: `SCREENS` (and `BASE` when set) holds the mapped image of [`BUILD`].
+    let Some((entries, count)) = (unsafe { hud_table(base) }) else { return false };
+    let visible = |hash| unsafe { hud_comp_visible(base, entries, count, hash) }.unwrap_or(false);
+    !visible(HUD_PAUSE_MENU) && !visible(HUD_SHOP_MENU) && visible(HUD_QUICK_SELECT)
+}
+
+/// The weapon / equipment / radio wheel shows (and no pause or shop menu).
+/// Screen data comes from `SCREENS`, so this also works when `NativeAim = 0`
+/// leaves the look hook and `BASE` unset.
+pub fn radial_wheel_active() -> bool {
+    radial_wheel_shown(SCREENS.load(Ordering::Acquire))
 }
 
 /// Why the mouse is not the look's now, of the title's screens: frontend,
 /// pause, no player yet, the pause or shop menu, a modal; `None` in the
 /// world (the weapon wheel included).
 pub fn menu_or_paused() -> Option<&'static str> {
-    screen_shown(BASE.load(Ordering::Acquire), false)
+    menu_or_paused_at(BASE.load(Ordering::Acquire), SCREENS.load(Ordering::Acquire))
+}
+
+fn menu_or_paused_at(look: usize, screens: usize) -> Option<&'static str> {
+    // NativeAim = 0 skips the look hook, but the virtual stick still needs
+    // to leave positional mode when the player opens the save menu.
+    screen_shown(if look == 0 { screens } else { look }, false)
+}
+
+/// The player's wanted stars, read at most every quarter second; `None` where
+/// they cannot be read surely. One log line when the number changes.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn wanted_stars() -> Option<u8> {
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, Option<u8>)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    match *last {
+        Some((at, stars)) if now.duration_since(at) < std::time::Duration::from_millis(250) => stars,
+        before => {
+            // SAFETY: `SCREENS` is set only for the image of [`BUILD`].
+            let stars = unsafe { crate::vehicle::wanted_stars(SCREENS.load(Ordering::Acquire)) };
+            if before.is_none_or(|(_, was)| was != stars) {
+                match stars {
+                    Some(stars) => tracing::info!(stars, "player lights: wanted stars"),
+                    None => tracing::info!("player lights: wanted stars not readable, normal lights"),
+                }
+            }
+            *last = Some((now, stars));
+            stars
+        }
+    }
+}
+
+/// Who the player is, at most every quarter second.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn character() -> Option<crate::vehicle::Character> {
+    use crate::vehicle::Character;
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, Option<Character>)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    match *last {
+        Some((at, who)) if now.duration_since(at) < std::time::Duration::from_millis(250) => who,
+        before => {
+            // SAFETY: `SCREENS` is set only for the image of [`BUILD`].
+            let who = unsafe { crate::vehicle::character(SCREENS.load(Ordering::Acquire)) };
+            if before.is_none_or(|(_, was)| was != who) {
+                tracing::info!(?who, "light bar: the player's character");
+            }
+            *last = Some((now, who));
+            who
+        }
+    }
+}
+
+/// Which trigger settings count now, read at most every 50 ms (a change of
+/// seat shows within that). One log line when it changes.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn trigger_place() -> crate::vehicle::TriggerPlace {
+    use crate::vehicle::TriggerPlace;
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, TriggerPlace)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    match *last {
+        Some((at, place)) if now.duration_since(at) < std::time::Duration::from_millis(50) => place,
+        before => {
+            // SAFETY: `SCREENS` is set only for the image of [`BUILD`].
+            let place = unsafe { crate::vehicle::trigger_place(SCREENS.load(Ordering::Acquire)) };
+            if before.is_none_or(|(_, was)| was != place) {
+                tracing::info!(?place, "triggers: own strengths of this place");
+            }
+            *last = Some((now, place));
+            place
+        }
+    }
 }
 
 pub(crate) fn pad_screens_supported() -> bool {
@@ -1223,48 +1410,54 @@ fn screen_shown(base: usize, pad: bool) -> Option<&'static str> {
     if map_active() {
         return Some("map");
     }
-    // SAFETY: both callers use only the mapped image of the supported build.
-    unsafe {
-        let byte = |rva: usize| *((base + rva) as *const u8);
-        if byte(UI_FRONTEND_ACTIVE) != 0 {
-            return Some("frontend");
+    let byte = |rva: usize| base.checked_add(rva).and_then(crate::safe_read::<u8>);
+    if byte(UI_FRONTEND_ACTIVE).unwrap_or(1) != 0 {
+        return Some("frontend");
+    }
+    if byte(USER_PAUSE).unwrap_or(1) != 0 {
+        return Some("user_pause");
+    }
+    if byte(MENU_PAUSE).unwrap_or(1) != 0 {
+        return Some("menu_pause");
+    }
+    if byte(SYS_PAUSE).unwrap_or(1) != 0 {
+        return Some("sys_pause");
+    }
+    let player = base.checked_add(LOCAL_PLAYER).and_then(crate::safe_read::<u64>).unwrap_or(0);
+    if player == 0 || (pad && !ptr_ok(player)) {
+        return Some("no_local_player");
+    }
+    // SAFETY: `hud_table` and `hud_comp_visible` read solely via `safe_read`.
+    if let Some((entries, count)) = unsafe { hud_table(base) } {
+        let blocked = |hash| unsafe { hud_comp_visible(base, entries, count, hash) }.unwrap_or(pad);
+        if blocked(HUD_PAUSE_MENU) {
+            return Some("pause_menu");
         }
-        if byte(USER_PAUSE) != 0 {
-            return Some("user_pause");
+        if blocked(HUD_SHOP_MENU) {
+            return Some("shop_menu");
         }
-        if byte(MENU_PAUSE) != 0 {
-            return Some("menu_pause");
+        if blocked(HUD_QUICK_SELECT) {
+            return pad.then_some("radial");
         }
-        if byte(SYS_PAUSE) != 0 {
-            return Some("sys_pause");
-        }
-        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
-        if player == 0 || (pad && !ptr_ok(player)) {
-            return Some("no_local_player");
-        }
-        if let Some((entries, count)) = hud_table(base) {
-            let blocked = |hash| hud_comp_visible(base, entries, count, hash).unwrap_or(pad);
-            if blocked(HUD_PAUSE_MENU) {
-                return Some("pause_menu");
-            }
-            if blocked(HUD_SHOP_MENU) {
-                return Some("shop_menu");
-            }
-            if blocked(HUD_QUICK_SELECT) {
-                return pad.then_some("radial");
-            }
-        } else if pad {
-            return Some("hud_unavailable");
-        }
-        if ((base + EXTRA_PAUSE) as *const u32).read_unaligned() != 0 {
-            return Some("extra_pause");
-        }
-        let modal = ((base + UI_MODAL_MGR) as *const u64).read_unaligned();
-        if pad && !ptr_ok(modal) {
-            return Some("modal_unavailable");
-        }
-        if ptr_ok(modal) && ((modal + 0x14) as *const u32).read_unaligned() != 0 {
-            return Some("modal");
+    } else if pad {
+        return Some("hud_unavailable");
+    }
+    if base.checked_add(EXTRA_PAUSE).and_then(crate::safe_read::<u32>).unwrap_or(1) != 0 {
+        return Some("extra_pause");
+    }
+    let modal = base.checked_add(UI_MODAL_MGR).and_then(crate::safe_read::<u64>).unwrap_or(0);
+    if pad && !ptr_ok(modal) {
+        return Some("modal_unavailable");
+    }
+    if ptr_ok(modal) {
+        match usize::try_from(modal)
+            .ok()
+            .and_then(|addr| addr.checked_add(0x14))
+            .and_then(crate::safe_read::<u32>)
+        {
+            Some(v) if v != 0 => return Some("modal"),
+            None if pad => return Some("modal_unavailable"),
+            _ => {}
         }
     }
     None
@@ -1396,8 +1589,8 @@ unsafe fn widget_from_holder(holder: u64) -> Option<u64> {
     if !ptr_ok(holder) {
         return None;
     }
-    // SAFETY: a widget holder (`0x14530dc70` reads `+0x10`).
-    let w = unsafe { ((holder + 0x10) as *const u64).read_unaligned() };
+    let addr = usize::try_from(holder).ok()?.checked_add(0x10)?;
+    let w = crate::safe_read::<u64>(addr)?;
     ptr_ok(w).then_some(w)
 }
 
@@ -1405,30 +1598,25 @@ unsafe fn widget_visible(w: u64) -> bool {
     if !ptr_ok(w) {
         return false;
     }
-    // SAFETY: an `fwuiWidget`; as `0x14530e200` reads its visibility.
-    unsafe {
-        ptr_ok((w as *const u64).read_unaligned())
-            && ((w + 0x148) as *const u32).read_unaligned() & 0x400 == 0
-            && ((w + 0x153) as *const u8).read() == 1
-            && ((w + 0x155) as *const u8).read() == 1
-    }
+    let Ok(addr) = usize::try_from(w) else { return false };
+    crate::safe_read::<u64>(addr).is_some_and(ptr_ok)
+        && addr.checked_add(0x148).and_then(crate::safe_read::<u32>).is_some_and(|f| f & 0x400 == 0)
+        && addr.checked_add(0x153).and_then(crate::safe_read::<u8>) == Some(1)
+        && addr.checked_add(0x155).and_then(crate::safe_read::<u8>) == Some(1)
 }
 
 unsafe fn map_handler_bound(base: usize, handler: u64) -> bool {
     if base == 0 || !ptr_ok(handler) {
         return false;
     }
-    // SAFETY: checked pointer; the handler's vtable, its behaviour active
-    // (`+0x3c`) and its input bound (`+0x48`).
-    unsafe {
-        (handler as *const u64).read_unaligned() == (base + MAP_INPUT_HANDLER_VTABLE) as u64
-            && ((handler + 0x3c) as *const u8).read() != 0
-            && ptr_ok(((handler + 0x48) as *const u64).read_unaligned())
-    }
+    let Ok(addr) = usize::try_from(handler) else { return false };
+    crate::safe_read::<u64>(addr) == Some((base + MAP_INPUT_HANDLER_VTABLE) as u64)
+        && addr.checked_add(0x3c).and_then(crate::safe_read::<u8>).is_some_and(|v| v != 0)
+        && addr.checked_add(0x48).and_then(crate::safe_read::<u64>).is_some_and(ptr_ok)
 }
 
 unsafe fn map_active_at(base: usize, handler: u64, cam: u64, recent: bool) -> bool {
-    // SAFETY: the handler checked first; the camera a visible widget with a viewport.
+    // SAFETY: helper functions read strictly via `safe_read`.
     unsafe {
         if !recent || !map_handler_bound(base, handler) {
             return false;
@@ -1436,18 +1624,30 @@ unsafe fn map_active_at(base: usize, handler: u64, cam: u64, recent: bool) -> bo
         let cam = if ptr_ok(cam) && cam & 0x0f == 0 {
             cam
         } else {
-            match widget_from_holder(((handler + 0x30) as *const u64).read_unaligned()) {
+            let Some(holder) = usize::try_from(handler)
+                .ok()
+                .and_then(|addr| addr.checked_add(0x30))
+                .and_then(crate::safe_read::<u64>)
+            else {
+                return false;
+            };
+            match widget_from_holder(holder) {
                 Some(c) => c,
                 None => return false,
             }
         };
-        widget_visible(cam) && ptr_ok(((cam + 0x1c0) as *const u64).read_unaligned())
+        widget_visible(cam)
+            && usize::try_from(cam)
+                .ok()
+                .and_then(|addr| addr.checked_add(0x1c0))
+                .and_then(crate::safe_read::<u64>)
+                .is_some_and(ptr_ok)
     }
 }
 
 /// The title's map is open and updating.
 pub fn map_active() -> bool {
-    let base = BASE.load(Ordering::Acquire);
+    let base = SCREENS.load(Ordering::Acquire);
     if base == 0 || !MAP_HOOKED.load(Ordering::Relaxed) {
         return false;
     }
@@ -1464,6 +1664,11 @@ pub fn map_active() -> bool {
     }
 }
 
+/// The open map's camera, 0 for none: read on the map's thread.
+pub(crate) fn live_map_camera() -> usize {
+    if map_active() { LIVE_MAP_CAM.load(Ordering::Acquire) } else { 0 }
+}
+
 fn forget_map() {
     LIVE_MAP_HANDLER.store(0, Ordering::Release);
     LIVE_MAP_CAM.store(0, Ordering::Release);
@@ -1474,7 +1679,7 @@ fn forget_map() {
 unsafe extern "C" fn map_update_entered(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved registers.
     let handler = unsafe { (*regs).rcx };
-    let base = BASE.load(Ordering::Acquire);
+    let base = SCREENS.load(Ordering::Acquire);
     // SAFETY: checked pointers.
     unsafe {
         if base == 0
@@ -1495,7 +1700,7 @@ unsafe extern "C" fn map_update_entered(regs: *mut Regs) {
 unsafe extern "C" fn map_bind_entered(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved registers.
     let handler = unsafe { (*regs).rcx };
-    let base = BASE.load(Ordering::Acquire);
+    let base = SCREENS.load(Ordering::Acquire);
     // SAFETY: checked pointers.
     unsafe {
         if !map_handler_bound(base, handler) {
@@ -1641,21 +1846,23 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
     };
     // SAFETY: the stub's return-address slot.
     unsafe { *slot = ret };
-    let base = BASE.load(Ordering::Acquire);
+    let base = SCREENS.load(Ordering::Acquire);
     let handler = LIVE_MAP_HANDLER.load(Ordering::Acquire) as u64;
     let cam = rax;
     // SAFETY: pointers checked before the map's state is read.
     if base == 0 || !ptr_ok(cam) || cam & 0x0f != 0 || !unsafe { map_active_at(base, handler, cam, true) } {
-        let _ = (mm::take_drag(), mm::take_zoom_wheel());
+        let _ = (mm::take_drag(), mm::take_zoom_wheel(), mm::take_touch());
         return;
     }
     LIVE_MAP_CAM.store(cam as usize, Ordering::Release);
     LAST_MAP_UPDATE_US.store(now_us().max(1), Ordering::Release);
-    if !LOGGED_MAP.swap(true, Ordering::Relaxed) {
+    if MENUS_ON.load(Ordering::Relaxed) && !LOGGED_MAP.swap(true, Ordering::Relaxed) {
         tracing::info!("menu mouse: the map is open, its cursor follows the mouse");
     }
-    if ui_mode() != UiMode::Map {
-        let _ = (mm::take_drag(), mm::take_zoom_wheel());
+    // Hooked for the pad alone: its touchpad moves the map, the mouse does not.
+    let pad_only = !MENUS_ON.load(Ordering::Relaxed);
+    if if pad_only { crate::modules::gameinput::f10_open() } else { ui_mode() != UiMode::Map } {
+        let _ = (mm::take_drag(), mm::take_zoom_wheel(), mm::take_touch());
         return;
     }
     // Opening: what is queued waits.
@@ -1663,9 +1870,17 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
     if unsafe { ((cam + 0x450) as *const u32).read_unaligned() } != 0 {
         return;
     }
-    let drag = mm::take_drag();
-    let wheel = mm::take_zoom_wheel();
-    let follow = mm::map_cursor_active();
+    let (drag, wheel, follow) = match (mm::take_drag(), mm::take_zoom_wheel()) {
+        _ if pad_only => (None, 0, false),
+        (drag, wheel) => (drag, wheel, mm::map_cursor_active()),
+    };
+    // A PlayStation pad's touchpad: about the middle, where the pad's cursor is.
+    let (touch_drag, touch_zoom) = mm::take_touch();
+    let (drag, wheel, pivot) = if touch_drag.is_some() || touch_zoom != 0 {
+        (touch_drag, touch_zoom, [0.5; 2])
+    } else {
+        (drag, wheel, mm::cursor_norm())
+    };
     if !follow && drag.is_none() && wheel == 0 {
         return;
     }
@@ -1719,7 +1934,7 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
                 } else {
                     let factor = 1.24_f32.powf((wheel as f32 / 120.0).clamp(-12.0, 12.0));
                     if factor.is_finite() && factor > 0.0 {
-                        let [x, y] = mm::cursor_norm();
+                        let [x, y] = pivot;
                         let pivot = Vec4([x, y, 0.0, 0.0]);
                         let zoom: unsafe extern "C" fn(u64, f32, *const [f32; 4]) -> u8 =
                             std::mem::transmute(base + MAP_ZOOM_STEP_PIVOT);
@@ -1950,6 +2165,7 @@ unsafe extern "C" fn ui_screens_before(regs: *mut Regs) {
     if ui_mode() != UiMode::Menu {
         return;
     }
+    let clicked = mm::click_pending();
     let Some([nx, ny]) = mm::take_hover_if_moved() else { return };
     let base = BASE.load(Ordering::Acquire);
     // SAFETY: `callhook`'s saved registers.
@@ -1986,6 +2202,9 @@ unsafe extern "C" fn ui_screens_before(regs: *mut Regs) {
                 };
                 walk_focus(base, kind == 1, obj, obj, px, py, 0, &mut best);
             }
+            if clicked {
+                log_menu_click(count, best.as_ref().map(|(_, hover)| matches!(hover, Hover::ListItem { .. })));
+            }
             let Some((_, hover)) = best else { return };
             let set_target = |mgr: bool, root: u64, widget: u64| {
                 let (at, how) = if mgr { (FWUI_MGR_SET_TARGET, 2) } else { (FWUI_CTRL_SET_TARGET, 3) };
@@ -2013,12 +2232,23 @@ unsafe extern "C" fn ui_screens_before(regs: *mut Regs) {
     });
 }
 
-/// The map's and the menus' hooks, after the look's.
+/// The first clicks on menus: what the screen hook found under the cursor
+/// (`None` nothing, else whether a list's item).
+fn log_menu_click(screens: usize, found: Option<bool>) {
+    static LINES: AtomicU32 = AtomicU32::new(0);
+    if LINES.fetch_add(1, Ordering::Relaxed) < 40 {
+        match found {
+            Some(list_item) => tracing::info!(screens, list_item, "menu mouse: a click selects the item under the cursor"),
+            None => tracing::info!(screens, "menu mouse: a click found no item under the cursor"),
+        }
+    }
+}
+
+/// The map's hooks; with `mouse` also the cursor that follows it.
 ///
 /// # Safety
 /// As [`install`].
-unsafe fn install_menus(base: usize) {
-    MENUS_ON.store(true, Ordering::Release);
+unsafe fn install_map(base: usize, mouse: bool) {
     let same = |rva: usize, bytes: &[u8]| image_bytes(base, rva, bytes.len()) == bytes;
     // SAFETY (each hook below): the image of [`BUILD`] before the title
     // runs; each entry's prologue (or call site's target) is compared first.
@@ -2060,7 +2290,8 @@ unsafe fn install_menus(base: usize) {
                             && same(MAP_MARK_PANNED, &MAP_MARK_PANNED_PROLOGUE)
                             && same(MAP_MGR_RESET_IDLE, &MAP_MGR_RESET_IDLE_PROLOGUE);
                         MAP_HELPERS_OK.store(helpers, Ordering::Release);
-                        if helpers
+                        if mouse
+                            && helpers
                             && let Err(e) = unsafe {
                                 callhook::redirect_call(
                                     base + MAP_CENTER_CURSOR_SITE,
@@ -2075,7 +2306,12 @@ unsafe fn install_menus(base: usize) {
                             zoom = map_zoom_hooked(),
                             raycast = MAP_RAYCAST_OK.load(Ordering::Relaxed),
                             helpers,
-                            "menu mouse: map cursor, drag and wheel zoom hooked"
+                            "{}",
+                            if mouse {
+                                "menu mouse: map cursor, drag and wheel zoom hooked"
+                            } else {
+                                "map: hooked for the touchpad, without the mouse"
+                            }
                         );
                     }
                     Err(e) => tracing::warn!("menu mouse: no map drag (its call is not the code expected: {e})"),
@@ -2084,6 +2320,17 @@ unsafe fn install_menus(base: usize) {
             Err(e) => tracing::warn!("menu mouse: no map drag (no return stub: {e})"),
         }
     }
+}
+
+/// The map's and the menus' hooks for the mouse, after the look's.
+///
+/// # Safety
+/// As [`install`].
+unsafe fn install_menus(base: usize) {
+    MENUS_ON.store(true, Ordering::Release);
+    // SAFETY: the caller's promise.
+    unsafe { install_map(base, true) };
+    let same = |rva: usize, bytes: &[u8]| image_bytes(base, rva, bytes.len()) == bytes;
     let fwui = same(FWUI_GET_BOUNDS, &FWUI_GET_BOUNDS_PROLOGUE)
         && same(FWUI_IS_FOCUSABLE_1, &FWUI_IS_FOCUSABLE_1_PROLOGUE)
         && same(FWUI_IS_FOCUSABLE_2, &FWUI_IS_FOCUSABLE_2_PROLOGUE)
@@ -2105,7 +2352,77 @@ unsafe fn install_menus(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{AtomicPair, MouseOwner, mouse_owner, rect_inside, registered_raw_devices, share_latched, window_class};
+    use super::{AtomicPair, MouseBatch, MouseOwner, mouse_owner, rect_inside, registered_raw_devices, share_latched, window_class};
+
+    #[test]
+    fn mouse_batch_sums_like_per_packet_adds() {
+        let packets = [(1, 0), (0, -1), (0, 0), (2, 1), (-3, 0), (i32::MAX, 0), (5, 0)];
+        let per_packet = AtomicPair::new();
+        let mut batch = MouseBatch::default();
+        for (dx, dy) in packets {
+            per_packet.add(dx, dy);
+            batch.add(dx, dy, false);
+        }
+        assert_eq!((batch.dx, batch.dy), per_packet.take());
+        assert!(batch.moved);
+        assert_eq!((batch.hand_counts, batch.hand_packets), (i32::MAX as u32 + 13, 6));
+
+        // Another program's packets turn the camera and are no hand's.
+        let mut injected = MouseBatch::default();
+        for _ in 0..100 {
+            injected.add(1, 1, true);
+        }
+        assert_eq!((injected.dx, injected.dy, injected.moved), (100, 100, true));
+        assert_eq!((injected.hand_counts, injected.hand_packets), (0, 0));
+        injected.add(-3, 4, false);
+        assert_eq!((injected.hand_counts, injected.hand_packets), (7, 1));
+        assert!(!MouseBatch::default().moved);
+    }
+
+    #[test]
+    fn mouse_records_must_fit_both_reported_and_available_bytes() {
+        use windows_sys::Win32::UI::Input::{RAWINPUT, RAWINPUTHEADER, RAWMOUSE, RIM_TYPEMOUSE};
+        let mut batch = MouseBatch::default();
+        let mut bytes = [0u8; size_of::<RAWINPUT>()];
+        let len = bytes.len();
+        let start = std::mem::offset_of!(RAWINPUT, data);
+        let x = start + std::mem::offset_of!(RAWMOUSE, lLastX);
+        bytes[..4].copy_from_slice(&RIM_TYPEMOUSE.to_ne_bytes());
+        bytes[x..x + 4].copy_from_slice(&4i32.to_ne_bytes());
+        for invalid in [0, size_of::<RAWINPUTHEADER>(), start + size_of::<RAWMOUSE>() - 1, len + 1] {
+            bytes[4..8].copy_from_slice(&(invalid as u32).to_ne_bytes());
+            assert_eq!(super::add_raw_packet(&mut batch, &bytes), None);
+        }
+        bytes[4..8].copy_from_slice(&(len as u32).to_ne_bytes());
+        assert_eq!(super::add_raw_packet(&mut batch, &bytes[..7]), None);
+        assert_eq!(super::add_raw_packet(&mut batch, &bytes[..len - 1]), None);
+        assert!(!batch.moved);
+        assert_eq!(super::add_raw_packet(&mut batch, &bytes), Some(len));
+        // No device in the header: injected.
+        assert_eq!((batch.dx, batch.hand_packets), (4, 0));
+        // Opposing packets are motion as well.
+        batch.add(-4, 0, false);
+        batch.add(4, 0, false);
+        batch.add(-4, 0, false);
+        assert_eq!((batch.dx, batch.dy, batch.moved), (0, 0, true));
+        assert_eq!((batch.hand_counts, batch.hand_packets), (12, 3));
+    }
+
+    #[test]
+    fn buffered_mouse_respects_record_count_and_storage_bounds() {
+        use windows_sys::Win32::UI::Input::{RAWINPUT, RAWMOUSE, RIM_TYPEMOUSE};
+        let mut packet = [0u8; size_of::<RAWINPUT>().next_multiple_of(8)];
+        let x = std::mem::offset_of!(RAWINPUT, data) + std::mem::offset_of!(RAWMOUSE, lLastX);
+        packet[..4].copy_from_slice(&RIM_TYPEMOUSE.to_ne_bytes());
+        packet[4..8].copy_from_slice(&(size_of::<RAWINPUT>() as u32).to_ne_bytes());
+        packet[x..x + 4].copy_from_slice(&3i32.to_ne_bytes());
+        let storage = packet.repeat(2);
+        for (count, result, dx) in [(0, Some(()), 0), (1, Some(()), 3), (2, Some(()), 6), (3, None, 6)] {
+            let mut batch = MouseBatch::default();
+            assert_eq!(super::add_raw_records(&mut batch, &storage, count), result);
+            assert_eq!(batch.dx, dx);
+        }
+    }
 
     #[test]
     fn pad_needs_clear_screens_even_without_mouse_hooks() {
@@ -2113,8 +2430,9 @@ mod tests {
         use std::cell::Cell;
         // Only the span of image globals the screen check reads. The HUD
         // table, vtable and components are local to this test.
-        let data = vec![Cell::new(0u8); MENU_PAUSE + 1 - SYS_PAUSE];
-        let base = data.as_ptr() as usize - SYS_PAUSE;
+        let mut image = crate::title_image::TitleImage::new(SYS_PAUSE..MENU_PAUSE + 1);
+        let base = image.base();
+        let data = Cell::from_mut(image.bytes_mut()).as_slice_of_cells();
         let mut vtable = [0u64; 6];
         vtable[5] = (base + HUD_STD_STATE_VFN) as u64;
         let components: [[Cell<u64>; 8]; 3] = Default::default();
@@ -2155,13 +2473,19 @@ mod tests {
             assert!(play());
         }
         // Enter the map through pause, navigate, then return to play.
+        // The virtual stick sees both phases even without a look hook.
+        assert_eq!(menu_or_paused_at(0, 0), None);
         data[MENU_PAUSE - SYS_PAUSE].set(1);
         assert!(!play());
+        assert_eq!(menu_or_paused_at(0, base), Some("menu_pause"));
+        assert_eq!(menu_or_paused_at(base, 0), Some("menu_pause"));
         components[0][7].set(2 << 16);
         data[MENU_PAUSE - SYS_PAUSE].set(0);
         assert!(!play());
+        assert_eq!(menu_or_paused_at(0, base), Some("pause_menu"));
         components[0][7].set(0);
         assert!(play());
+        assert_eq!(menu_or_paused_at(0, base), None);
         modal[5].set(1);
         assert!(!play());
         modal[5].set(0);
@@ -2171,6 +2495,95 @@ mod tests {
         hud[5].set(3);
         entries[1][1].set(0); // incomplete wheel entry
         assert!(!play());
+    }
+
+    #[test]
+    fn radial_wheel_reads_live_screens_without_the_native_aim_hook() {
+        const CHILD: &str = "LARP_TEST_RADIAL_WHEEL_SCREENS";
+        if std::env::var(CHILD).is_err() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "radial wheel child failed:\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        use super::*;
+        use std::cell::Cell;
+        let mut image = crate::title_image::TitleImage::new(SYS_PAUSE..MENU_PAUSE + 1);
+        let base = image.base();
+        let data = Cell::from_mut(image.bytes_mut()).as_slice_of_cells();
+        let mut vtable = [0u64; 6];
+        vtable[5] = (base + HUD_STD_STATE_VFN) as u64;
+        let components: [[Cell<u64>; 8]; 3] = Default::default();
+        let entries: [[Cell<u64>; 2]; 3] = Default::default();
+        for (i, hash) in [HUD_PAUSE_MENU, HUD_QUICK_SELECT, HUD_SHOP_MENU].into_iter().enumerate() {
+            components[i][0].set(vtable.as_ptr() as u64);
+            entries[i][0].set(u64::from(hash));
+            entries[i][1].set(components[i].as_ptr() as u64);
+        }
+        let hud: [Cell<u64>; 6] = Default::default();
+        hud[4].set(entries.as_ptr() as u64);
+        hud[5].set(entries.len() as u64);
+        let set = |rva: usize, value: u64| {
+            for (i, byte) in value.to_ne_bytes().into_iter().enumerate() {
+                data[rva - SYS_PAUSE + i].set(byte);
+            }
+        };
+        set(LOCAL_PLAYER, base as u64);
+        set(UI_HUD_MGR, hud.as_ptr() as u64);
+        // NativeAim = 0 leaves the look hook (BASE) unset, but install_for
+        // still published the supported image address to SCREENS.
+        SCREENS.store(base, Ordering::Release);
+        BASE.store(0, Ordering::Release);
+        // The quick-select component starts hidden; a hidden wheel is false.
+        assert!(!radial_wheel_active());
+        components[1][7].set(2 << 16);
+        assert!(radial_wheel_active(), "SCREENS must identify the wheel without NativeAim");
+        for i in [0, 2] {
+            components[i][7].set(2 << 16);
+            assert!(!radial_wheel_active(), "pause/shop menu hides the wheel check");
+            components[i][7].set(0);
+        }
+        set(UI_FRONTEND_ACTIVE, 1);
+        assert!(!radial_wheel_active());
+        set(UI_FRONTEND_ACTIVE, 0);
+        assert!(radial_wheel_active());
+        data[USER_PAUSE - SYS_PAUSE].set(1);
+        assert!(!radial_wheel_active());
+        data[USER_PAUSE - SYS_PAUSE].set(0);
+        assert!(radial_wheel_active());
+        set(LOCAL_PLAYER, 0);
+        assert!(!radial_wheel_active());
+        set(LOCAL_PLAYER, base as u64);
+        assert!(radial_wheel_active());
+        SCREENS.store(0, Ordering::Release);
+        assert!(!radial_wheel_active());
+    }
+
+    #[test]
+    fn truekeys_is_known_by_its_files() {
+        let dir = std::env::temp_dir().join(format!("larp-truekeys-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+        assert!(!super::truekeys_in(&dir));
+        put("amd_fidelityfx_loader_xbox.dll", "theirs");
+        put("truekeys.ini", "");
+        assert!(!super::truekeys_in(&dir));
+        put("amd_fidelityfx_loader_xbox_original.dll", "");
+        assert!(!super::truekeys_in(&dir));
+        put("amd_fidelityfx_loader_xbox_original.dll", "the game's");
+        assert!(super::truekeys_in(&dir));
+        // Uninstalled by hand: the original is back.
+        put("amd_fidelityfx_loader_xbox.dll", "the game's");
+        assert!(!super::truekeys_in(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2565,18 +2978,40 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_zoom_scale_keeps_high_zoom_sniper_optics_and_rejects_invalid() {
-        use super::sanitize_zoom_scale;
-        assert_eq!(sanitize_zoom_scale(0.005), 0.005);
-        assert_eq!(sanitize_zoom_scale(0.0005), 0.0005);
-        assert_eq!(sanitize_zoom_scale(1e-4), 1e-4);
-        assert_eq!(sanitize_zoom_scale(1.0), 1.0);
-        assert_eq!(sanitize_zoom_scale(2.0), 2.0);
-        assert_eq!(sanitize_zoom_scale(0.0), 1.0);
-        assert_eq!(sanitize_zoom_scale(-0.1), 1.0);
-        assert_eq!(sanitize_zoom_scale(f32::NAN), 1.0);
-        assert_eq!(sanitize_zoom_scale(f32::INFINITY), 1.0);
-        assert_eq!(sanitize_zoom_scale(f32::NEG_INFINITY), 1.0);
-        assert_eq!(sanitize_zoom_scale(2.5), 1.0);
+    fn noaccess_hud_and_map_pointers_return_safely_without_faulting() {
+        use super::*;
+        use windows_sys::Win32::System::Memory::{
+            MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
+        };
+        // Reserve inaccessible pages that pass `ptr_ok` (valid user VA, 4-byte aligned).
+        // SAFETY: uncommitted PAGE_NOACCESS allocation solely to test `safe_read`.
+        let reserved = unsafe { VirtualAlloc(std::ptr::null(), 0x10000, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!reserved.is_null());
+        let bad = reserved as u64;
+        assert!(ptr_ok(bad), "reserved PAGE_NOACCESS address must pass ptr_ok");
+
+        let mut image = crate::title_image::TitleImage::new(SYS_PAUSE..MENU_PAUSE + 1);
+        let base = image.base();
+        let data = image.bytes_mut();
+        let write_u64 = |buf: &mut [u8], rva: usize, val: u64| {
+            let off = rva - SYS_PAUSE;
+            buf[off..off + 8].copy_from_slice(&val.to_ne_bytes());
+        };
+        write_u64(data, LOCAL_PLAYER, bad);
+        write_u64(data, UI_HUD_MGR, bad);
+        write_u64(data, UI_MODAL_MGR, bad);
+
+        // SAFETY: `base` is our test TitleImage and `bad` is PAGE_NOACCESS.
+        unsafe {
+            assert_eq!(hud_table(base), None);
+            assert_eq!(hud_comp_visible(base, bad, 8, HUD_PAUSE_MENU), None);
+            assert!(!radial_wheel_shown(base));
+            assert_eq!(screen_shown(base, true), Some("hud_unavailable"));
+            assert_eq!(screen_shown(base, false), None);
+            assert!(!map_active_at(base, bad, bad, true));
+            assert_eq!(widget_from_holder(bad), None);
+            assert!(!widget_visible(bad));
+            VirtualFree(reserved, 0, MEM_RELEASE);
+        }
     }
 }

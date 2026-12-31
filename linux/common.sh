@@ -2,7 +2,7 @@
 # Shared by run.sh and setup.sh. Adapted from XiRIseven's #204 and LarpCity.
 # shellcheck shell=bash
 
-die() { printf 'VODKA REVIVED: %s\n' "$*" >&2; exit 1; }
+die() { printf 'VODKA: %s\n' "$*" >&2; exit 1; }
 
 linux_path() {
     local path
@@ -59,7 +59,7 @@ layout() {
     for candidate in "$bin"/[dD]3[dD][cC][oO][mM][pP][iI][lL][eE][rR]_47.[dD][lL][lL]; do
         [[ -e $candidate || -L $candidate ]] || continue
         [[ ! -e $compiler || $compiler -ef $candidate ]] ||
-            die "Multiple copies of d3dcompiler_47.dll in $bin. Use a clean VODKA REVIVED folder."
+            die "Multiple copies of d3dcompiler_47.dll in $bin. Use a clean VODKA folder."
         compiler=$candidate
     done
     compiler_sha=3e56c1a0867aa04cbca948b3664fcac5d51275865cd044a45a3fd6ce636ee914
@@ -75,8 +75,7 @@ matches_hash() {
 # HadesX23 (VODKA #1103) recommends GE-Proton 11-16 or newer. Compare
 # versions across all Steam installs before choosing a fallback.
 find_proton() {
-    local steam candidate name rest major minor patch
-    local best_major=-1 best_minor=-1 best_patch=-1
+    local steam candidate name major minor patch best_major=-1 best_minor=-1 best_patch=0
     local best='' experimental='' unversioned=''
     if [[ -n ${PROTONPATH:-} ]]; then
         [[ -f $PROTONPATH/proton && -x $PROTONPATH/proton ]] ||
@@ -89,15 +88,14 @@ find_proton() {
         for candidate in "$steam"/compatibilitytools.d/GE-Proton*; do
             [[ -f $candidate/proton && -x $candidate/proton ]] || continue
             name=${candidate##*/}
-            if [[ $name =~ ^GE-Proton([0-9]+)-([0-9]+)($|[-.]) ]]; then
+            # Only a trailing .N identifies a patch. Keep other suffixes tied.
+            if [[ $name =~ ^GE-Proton([0-9]+)-([0-9]+)($|[.]([0-9]+)$|[-.]) ]]; then
                 major=$((10#${BASH_REMATCH[1]}))
                 minor=$((10#${BASH_REMATCH[2]}))
-                patch=0
-                rest=${name#GE-Proton"${BASH_REMATCH[1]}"-"${BASH_REMATCH[2]}"}
-                if [[ $rest =~ ^[-.]([0-9]+)($|[-.]) ]]; then
-                    patch=$((10#${BASH_REMATCH[1]}))
-                fi
-                if ((major > best_major || (major == best_major && (minor > best_minor || (minor == best_minor && patch > best_patch))))); then
+                patch=$((10#${BASH_REMATCH[4]:-0}))
+                if ((major > best_major ||
+                     (major == best_major && minor > best_minor) ||
+                     (major == best_major && minor == best_minor && patch > best_patch))); then
                     best=$candidate
                     best_major=$major
                     best_minor=$minor
@@ -114,13 +112,13 @@ find_proton() {
     done
     if ((best_major > 11 || (best_major == 11 && best_minor >= 16))); then
         linux_path "$best"
-    elif [[ -n $best || -n $unversioned ]]; then
-        candidate=${best:-$unversioned}
-        printf 'VODKA REVIVED: Using %s. Prefer GE-Proton 11-16 or later.\n' "${candidate##*/}" >&2
-        linux_path "$candidate"
     elif [[ -n $experimental ]]; then
         printf 'VODKA: Using Proton - Experimental. If launch hangs, install GE-Proton 11-16 or later or set PROTONPATH.\n' >&2
         linux_path "$experimental"
+    elif [[ -n $best || -n $unversioned ]]; then
+        candidate=${best:-$unversioned}
+        printf 'VODKA: Using %s. Prefer GE-Proton 11-16 or later.\n' "${candidate##*/}" >&2
+        linux_path "$candidate"
     else
         die 'Install GE-Proton or Proton Experimental and set PROTONPATH to its directory.'
     fi
@@ -139,13 +137,82 @@ is_x64_pe() {
 
 # Plain Wine also ships DLLs with these filenames. Detect the builtin marker
 # in the DOS stub so an unconfigured Wine prefix fails with a useful message.
+dll_is_wine_builtin() {
+    [[ -f $1 && -r $1 ]] &&
+        dd if="$1" bs=16 skip=4 count=1 status=none 2>/dev/null | LC_ALL=C grep -aqFx 'Wine builtin DLL'
+}
+
 check_wine_dll() {
     local dll=$bin/$1.dll
     [[ -f $dll ]] || dll=$WINEPREFIX/drive_c/windows/system32/$1.dll
     if [[ ! -f $dll || ! -s $dll || ! -r $dll ]] || ! is_x64_pe "$dll" 2>/dev/null ||
-        dd if="$dll" bs=16 skip=4 count=1 status=none | LC_ALL=C grep -aqFx 'Wine builtin DLL'; then
+        dll_is_wine_builtin "$dll"; then
         die "Missing native $1.dll. Configure x64 vkd3d-proton (D3D12) and DXVK (DXGI) in $WINEPREFIX or beside vodka.exe."
     fi
+}
+
+# Raise an AMD GPU's DPM power state to 'high' during gameplay and restore
+# 'auto' when the launched process exits (adapted from Andbal23/RadeonVI,
+# GPL-3.0-or-later). Strictly AMD-only; LARP_GPU_PERF=0 leaves driver default.
+gpu_perf_note=''
+gpu_perf_raise() {
+    if [[ ${LARP_GPU_PERF:-auto} =~ ^(0|off|no|false)$ ]]; then
+        return 0
+    fi
+    local drm_root=${HW_SYS_DRM_ROOT:-/sys/class/drm}
+    local dev best='' best_vram=-1 vram
+    for dev in "$drm_root"/card[0-9]*/device; do
+        [[ -r $dev/vendor && $(<"$dev/vendor") == 0x1002 ]] || continue
+        [[ -r $dev/power_dpm_force_performance_level ]] || continue
+        vram=0
+        if [[ -r $dev/mem_info_vram_total ]]; then
+            vram=$(<"$dev/mem_info_vram_total")
+        fi
+        [[ $vram =~ ^[0-9]+$ ]] || vram=0
+        if (( vram > best_vram )); then
+            best=$dev
+            best_vram=$vram
+        fi
+    done
+    [[ -n $best ]] || return 0
+    local level_file=$best/power_dpm_force_performance_level
+    local card=${best%/device}
+    card=${card##*/card}
+    local marker=${XDG_RUNTIME_DIR:-/tmp}/larp-gpu-perf-card$card
+    local level
+    level=$(<"$level_file")
+    # Only touch 'auto', or 'high' left behind by an earlier run of this script.
+    if [[ $level != auto && ! ( $level == high && -e $marker ) ]]; then
+        gpu_perf_note="performance level '$level' (set outside this script, left as it is)"
+        return 0
+    fi
+    local helper='' candidate
+    for candidate in /usr/lib/gamemode/gpuclockctl /usr/libexec/gpuclockctl /usr/lib/x86_64-linux-gnu/gamemode/gpuclockctl; do
+        if [[ -x $candidate ]]; then
+            helper=$candidate
+            break
+        fi
+    done
+    if [[ -z $helper ]] || ! command -v pkexec >/dev/null 2>&1 || [[ " $(id -nG) " != *" gamemode "* ]]; then
+        gpu_perf_note="performance level 'auto' (install GameMode and join 'gamemode' group to hold 'high' DPM while playing)"
+        return 0
+    fi
+    if [[ $level != high ]]; then
+        timeout 10 pkexec "$helper" "$card" set high </dev/null >/dev/null 2>&1 || true
+    fi
+    if [[ $(<"$level_file") != high ]]; then
+        gpu_perf_note="performance level 'auto' (GameMode's helper could not raise it)"
+        return 0
+    fi
+    : > "$marker" 2>/dev/null || true
+    gpu_perf_note="performance level 'high' for this run, restoring 'auto' on exit (LARP_GPU_PERF=0 disables)"
+    local run_pid=$$
+    setsid bash -c '
+        while kill -0 "$1" 2>/dev/null; do sleep 2; done
+        timeout 10 pkexec "$2" "$3" set auto </dev/null >/dev/null 2>&1
+        rm -f "$4"
+    ' larp-gpu-perf "$run_pid" "$helper" "$card" "$marker" </dev/null >/dev/null 2>&1 &
+    disown 2>/dev/null || true
 }
 
 runner_paths() {
@@ -198,7 +265,7 @@ preflight() {
     done
     runner_paths
     if ! matches_hash "$compiler" "$compiler_sha"; then
-        [[ ! -e $compiler && ! -L $compiler ]] || die "Unexpected compiler at $compiler. Use a clean VODKA REVIVED folder."
+        [[ ! -e $compiler && ! -L $compiler ]] || die "Unexpected compiler at $compiler. Use a clean VODKA folder."
         matches_hash "$WINEPREFIX/drive_c/windows/system32/d3dcompiler_47.dll" "$compiler_sha" ||
             matches_hash "$WINEPREFIX/pfx/drive_c/windows/system32/d3dcompiler_47.dll" "$compiler_sha" ||
             die 'Missing Microsoft shader compiler. Run bash linux/setup.sh --install-compiler.'

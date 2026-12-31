@@ -233,14 +233,8 @@ fn install() {
         if unsafe { VirtualAlloc(page as *const _, PAGE, MEM_COMMIT, PROTECT.load(Relaxed) as u32) }.is_null() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        if COUNTS[2].fetch_add(1, Relaxed) < 8 {
-            tracing::warn!(
-                at = format_args!("{at:#x}"),
-                code = format_args!("{:#x}", r.ExceptionAddress as usize),
-                write = what == 1,
-                "write-combined heap: an uncommitted page was accessed and committed"
-            );
-        }
+        // Increment atomics only inside VEH (no heap allocation or logging locks).
+        COUNTS[2].fetch_add(1, Relaxed);
         EXCEPTION_CONTINUE_EXECUTION
     }
     static ONCE: std::sync::Once = std::sync::Once::new();

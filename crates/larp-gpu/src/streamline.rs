@@ -37,11 +37,13 @@
 //! carry ([`crate::reflex`]), so the constants and the present match.
 
 use std::ffi::{CStr, c_char, c_void};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
-use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::Graphics::Dxgi::IDXGIFactory2;
 use windows::core::Interface;
 
@@ -52,13 +54,16 @@ const FEATURE_REFLEX: u32 = 3;
 const FEATURE_PCL: u32 = 4;
 const FEATURE_DLSS_G: u32 = 1000;
 
-/// `PreferenceFlags`.
+/// `PreferenceFlags` (`sl.h`).
 const DISABLE_CL_STATE_TRACKING: u64 = 1 << 0;
+/// `PreferenceFlags::eDisableDebugText`: keep Streamline's on-screen debug text off.
+const DISABLE_DEBUG_TEXT: u64 = 1 << 1;
 const USE_MANUAL_HOOKING: u64 = 1 << 2;
+/// `PreferenceFlags::eUseDXGIFactoryProxy` (unused with `USE_MANUAL_HOOKING` + `slUpgradeInterface`).
+#[allow(dead_code)]
+const USE_DXGI_FACTORY_PROXY: u64 = 1 << 5;
 /// Needed for slSetTagForFrame (tags by frame token); without it every tag is refused.
 const USE_FRAME_BASED_RESOURCE_TAGGING: u64 = 1 << 7;
-/// `PreferenceFlags::eDisableDebugText`: keep Streamline's on-screen debug text off.
-const DISABLE_DEBUG_TEXT: u64 = 1 << 8;
 
 const RESULT_OK: i32 = 0;
 /// `sl::Result::eWarnOutOfVRAM` in Streamline v2.14.16 (`sl_result.h`: 39; 24 is `eErrorExceptionHandler`).
@@ -362,21 +367,13 @@ impl From<&str> for Refused {
 
 static API: OnceLock<Result<Api, Refused>> = OnceLock::new();
 
-/// Whether Streamline is set up: the swap chain is its proxy, Reflex goes
-/// through it and DLSS frame generation is there.
 /// Whether Streamline's interposer and DLSS-G plugin DLLs exist on disk.
 pub(crate) fn files_present() -> bool {
-    let dir = std::env::var_os("LARP_STREAMLINE_PATH")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
-        });
-    dir.is_some_and(|d| d.join("sl.interposer.dll").is_file() && d.join("sl.dlss_g.dll").is_file())
+    folder().is_some_and(|d| d.join("sl.interposer.dll").is_file() && d.join("sl.dlss_g.dll").is_file())
 }
 
+/// Whether Streamline is set up: the swap chain is its proxy, Reflex goes
+/// through it and DLSS frame generation is there.
 pub fn active() -> bool {
     matches!(API.get(), Some(Ok(_)))
 }
@@ -1010,12 +1007,76 @@ pub(crate) fn upgrade_factory(factory: &IDXGIFactory2) -> Option<IDXGIFactory2> 
     Some(upgraded)
 }
 
-fn token(api: &Api, frame: u64) -> Option<Token> {
-    let index = (frame as u32).max(1);
-    let mut token: Token = std::ptr::null();
-    // SAFETY: the out pointer and the frame's number.
-    let result = unsafe { (api.new_frame_token)(&mut token, &index) };
-    (result == 0 && !token.is_null()).then_some(token)
+/// Per-frame `sl::FrameToken` ring cache so Update, Submit, and Present threads
+/// reuse one token per frame id instead of calling `slGetNewFrameToken` 6+ times
+/// per frame with out-of-order indices.
+const TOKEN_CACHE_CAP: usize = 16;
+
+struct TokenCache {
+    entries: [(u32, usize); TOKEN_CACHE_CAP],
+    next: usize,
+    len: usize,
+}
+
+impl TokenCache {
+    const fn new() -> Self {
+        Self { entries: [(0, 0); TOKEN_CACHE_CAP], next: 0, len: 0 }
+    }
+
+    fn get_or_fetch(&mut self, frame: u64, fetch: impl FnOnce(u32) -> Option<Token>) -> Option<Token> {
+        let index = (frame as u32).max(1);
+        for &(cached_index, ptr) in &self.entries[..self.len] {
+            if cached_index == index {
+                return Some(ptr as Token);
+            }
+        }
+        let tok = fetch(index)?;
+        self.entries[self.next] = (index, tok as usize);
+        self.next = (self.next + 1) % TOKEN_CACHE_CAP;
+        if self.len < TOKEN_CACHE_CAP {
+            self.len += 1;
+        }
+        Some(tok)
+    }
+}
+
+/// Serializes non-blocking Streamline SDK calls (`slGetNewFrameToken`,
+/// `slReflexSetOptions`, `slPCLSetMarker`, `slDLSSGSetOptions`,
+/// `slDLSSGGetState`, `slSetConstants`, `slSetTagForFrame`) across threads.
+/// NEVER held across blocking `slReflexSleep`, GPU fence waits, or `Present`.
+struct SdkState {
+    tokens: TokenCache,
+    given_key: u32,
+    given_formats: Option<DlssgFormats>,
+    hudless_tagged: bool,
+    distortion_tagged: bool,
+}
+
+impl SdkState {
+    const fn new() -> Self {
+        Self {
+            tokens: TokenCache::new(),
+            given_key: 0,
+            given_formats: None,
+            hudless_tagged: false,
+            distortion_tagged: false,
+        }
+    }
+}
+
+static SDK_LOCK: Mutex<SdkState> = Mutex::new(SdkState::new());
+
+fn sdk() -> std::sync::MutexGuard<'static, SdkState> {
+    SDK_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn token_locked(state: &mut SdkState, api: &Api, frame: u64) -> Option<Token> {
+    state.tokens.get_or_fetch(frame, |index| {
+        let mut token: Token = std::ptr::null();
+        // SAFETY: the out pointer and the frame's number, serialized under SDK_LOCK.
+        let result = unsafe { (api.new_frame_token)(&mut token, &index) };
+        (result == 0 && !token.is_null()).then_some(token)
+    })
 }
 
 fn viewport() -> Viewport {
@@ -1062,17 +1123,26 @@ pub(crate) fn reflex_mode(mode: u32, frame_limit_us: u32) -> bool {
         virtual_key: 0,
         id_thread: 0,
     };
-    // SAFETY: options of the SDK's layout, alive for the call.
-    let result = unsafe { (api.reflex_set_options)(&options) };
+    let result = {
+        let _sdk = sdk();
+        // SAFETY: options of the SDK's layout, alive for the call.
+        unsafe { (api.reflex_set_options)(&options) }
+    };
     said("slReflexSetOptions", result);
     result == 0
 }
 
 /// Reflex's sleep before the simulation of frame `frame`.
+/// Acquires `SDK_LOCK` only to obtain/cache the `FrameToken` and releases it
+/// before entering the blocking `slReflexSleep` call so `Present` cannot deadlock.
 pub(crate) fn reflex_sleep(frame: u64) -> bool {
     let Some(api) = api() else { return false };
-    let Some(token) = token(api, frame) else { return false };
-    // SAFETY: a token Streamline gave.
+    let token = {
+        let mut state = sdk();
+        token_locked(&mut state, api, frame)
+    };
+    let Some(token) = token else { return false };
+    // SAFETY: a token Streamline gave; SDK_LOCK is not held across the sleep.
     let result = unsafe { (api.reflex_sleep)(token) };
     said("slReflexSleep", result);
     result == 0
@@ -1082,9 +1152,12 @@ pub(crate) fn reflex_sleep(frame: u64) -> bool {
 /// frame `frame`.
 pub(crate) fn marker(kind: u32, frame: u64) -> bool {
     let Some(api) = api() else { return false };
-    let Some(token) = token(api, frame) else { return false };
-    // SAFETY: a marker of the enum and a token Streamline gave.
-    let result = unsafe { (api.pcl_set_marker)(kind, token) };
+    let result = {
+        let mut state = sdk();
+        let Some(token) = token_locked(&mut state, api, frame) else { return false };
+        // SAFETY: a marker of the enum and a token Streamline gave.
+        unsafe { (api.pcl_set_marker)(kind, token) }
+    };
     said("slPCLSetMarker", result);
     result == 0
 }
@@ -1092,10 +1165,13 @@ pub(crate) fn marker(kind: u32, frame: u64) -> bool {
 /// The camera of frame `frame`.
 pub(crate) fn set_constants(frame: u64, constants: &Constants) -> bool {
     let Some(api) = api() else { return false };
-    let Some(token) = token(api, frame) else { return false };
     let viewport = viewport();
-    // SAFETY: constants of the SDK's layout and a token Streamline gave.
-    let result = unsafe { (api.set_constants)(constants, token, &viewport) };
+    let result = {
+        let mut state = sdk();
+        let Some(token) = token_locked(&mut state, api, frame) else { return false };
+        // SAFETY: constants of the SDK's layout and a token Streamline gave.
+        unsafe { (api.set_constants)(constants, token, &viewport) }
+    };
     said("slSetConstants", result);
     result == 0
 }
@@ -1108,12 +1184,105 @@ pub(crate) struct Tag<'a> {
     pub extent: Extent,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OptionalTag {
+    Set,
+    ClearNull,
+    Omit,
+}
+
+/// When an optional tag (`hudless` or `distortion`) transitions from `Some` to
+/// `None`, Streamline requires an explicit null-resource `ResourceTag` to clear
+/// the previous binding instead of omitting the tag.
+fn optional_tag_action(present: bool, previously_tagged: bool) -> OptionalTag {
+    if present {
+        OptionalTag::Set
+    } else if previously_tagged {
+        OptionalTag::ClearNull
+    } else {
+        OptionalTag::Omit
+    }
+}
+
+fn empty_resource_tag() -> ResourceTag {
+    ResourceTag {
+        base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
+        resource: std::ptr::null_mut(),
+        kind: 0,
+        lifecycle: ONLY_VALID_NOW,
+        extent: Extent::default(),
+    }
+}
+
+fn build_resource_tags(
+    depth: &mut Resource,
+    depth_extent: Extent,
+    vectors: &mut Resource,
+    vectors_extent: Extent,
+    hudless: Option<(&mut Resource, Extent)>,
+    distortion: Option<(&mut Resource, Extent)>,
+    hudless_tagged: bool,
+    distortion_tagged: bool,
+) -> ([ResourceTag; 4], usize, OptionalTag, OptionalTag) {
+    let mut tags = std::array::from_fn::<ResourceTag, 4, _>(|_| empty_resource_tag());
+    let mut count = 0usize;
+    tags[count] = ResourceTag {
+        resource: depth,
+        kind: BUFFER_DEPTH,
+        extent: depth_extent,
+        ..empty_resource_tag()
+    };
+    count += 1;
+    tags[count] = ResourceTag {
+        resource: vectors,
+        kind: BUFFER_MOTION_VECTORS,
+        extent: vectors_extent,
+        ..empty_resource_tag()
+    };
+    count += 1;
+    let hudless_action = optional_tag_action(hudless.is_some(), hudless_tagged);
+    match (hudless_action, hudless) {
+        (OptionalTag::Set, Some((r, extent))) => {
+            tags[count] = ResourceTag { resource: r, kind: BUFFER_HUDLESS, extent, ..empty_resource_tag() };
+            count += 1;
+        }
+        (OptionalTag::ClearNull, _) => {
+            tags[count] = ResourceTag {
+                resource: std::ptr::null_mut(),
+                kind: BUFFER_HUDLESS,
+                extent: Extent::default(),
+                ..empty_resource_tag()
+            };
+            count += 1;
+        }
+        _ => {}
+    }
+    let distortion_action = optional_tag_action(distortion.is_some(), distortion_tagged);
+    match (distortion_action, distortion) {
+        (OptionalTag::Set, Some((r, extent))) => {
+            tags[count] = ResourceTag { resource: r, kind: BUFFER_DISTORTION, extent, ..empty_resource_tag() };
+            count += 1;
+        }
+        (OptionalTag::ClearNull, _) => {
+            tags[count] = ResourceTag {
+                resource: std::ptr::null_mut(),
+                kind: BUFFER_DISTORTION,
+                extent: Extent::default(),
+                ..empty_resource_tag()
+            };
+            count += 1;
+        }
+        _ => {}
+    }
+    (tags, count, hudless_action, distortion_action)
+}
+
 /// Tags frame `frame`'s depth, motion vectors and (if there is one) its
-/// HUD-less picture on `list`, which runs before its present: Streamline
-/// copies each there.
+/// HUD-less picture and distortion field on `list`, which runs before its
+/// present: Streamline copies each there. Emits an explicit null-resource tag
+/// whenever `hudless` or `distortion` transitions from `Some` to `None`.
 pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vectors: Tag, hudless: Option<Tag>, distortion: Option<Tag>) -> bool {
     let Some(api) = api() else { return false };
-    let Some(token) = token(api, frame) else { return false };
     let resource = |t: &Tag| {
         // SAFETY: a live texture of ours.
         let desc = unsafe { t.texture.GetDesc() };
@@ -1136,34 +1305,41 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
             reserved: 0,
         }
     };
-    let mut inputs = [
-        Some((resource(&depth), BUFFER_DEPTH, depth.extent)),
-        Some((resource(&vectors), BUFFER_MOTION_VECTORS, vectors.extent)),
-        hudless.as_ref().map(|h| (resource(h), BUFFER_HUDLESS, h.extent)),
-        distortion.as_ref().map(|d| (resource(d), BUFFER_DISTORTION, d.extent)),
-    ];
-    let mut tags = std::array::from_fn::<ResourceTag, 4, _>(|_| ResourceTag {
-        base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
-        resource: std::ptr::null_mut(),
-        kind: 0,
-        lifecycle: ONLY_VALID_NOW,
-        extent: Extent::default(),
-    });
-    let mut count = 0usize;
-    for (r, kind, extent) in inputs.iter_mut().flatten() {
-        tags[count] = ResourceTag {
-            base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
-            resource: r,
-            kind: *kind,
-            lifecycle: ONLY_VALID_NOW,
-            extent: *extent,
-        };
-        count += 1;
-    }
+    let mut depth_res = resource(&depth);
+    let mut vectors_res = resource(&vectors);
+    let mut hudless_res = hudless.as_ref().map(|h| (resource(h), h.extent));
+    let mut distortion_res = distortion.as_ref().map(|d| (resource(d), d.extent));
     let viewport = viewport();
-    // SAFETY: tags of the SDK's layout over stack resources alive for the call;
-    // an open list of ours.
-    let result = unsafe { (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), count as u32, list.as_raw()) };
+    let result = {
+        let mut state = sdk();
+        let Some(token) = token_locked(&mut state, api, frame) else { return false };
+        let (tags, count, hudless_action, distortion_action) = build_resource_tags(
+            &mut depth_res,
+            depth.extent,
+            &mut vectors_res,
+            vectors.extent,
+            hudless_res.as_mut().map(|(r, e)| (r, *e)),
+            distortion_res.as_mut().map(|(r, e)| (r, *e)),
+            state.hudless_tagged,
+            state.distortion_tagged,
+        );
+        // SAFETY: tags of the SDK's layout over stack resources alive for the call;
+        // an open list of ours, serialized under SDK_LOCK.
+        let result = unsafe { (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), count as u32, list.as_raw()) };
+        if result == 0 {
+            match hudless_action {
+                OptionalTag::Set => state.hudless_tagged = true,
+                OptionalTag::ClearNull => state.hudless_tagged = false,
+                OptionalTag::Omit => {}
+            }
+            match distortion_action {
+                OptionalTag::Set => state.distortion_tagged = true,
+                OptionalTag::ClearNull => state.distortion_tagged = false,
+                OptionalTag::Omit => {}
+            }
+        }
+        result
+    };
     said("slSetTagForFrame", result);
     result == 0
 }
@@ -1214,12 +1390,13 @@ pub(crate) fn normalize_dlssg_formats(color: DXGI_FORMAT, mvec: DXGI_FORMAT, dep
     }
 }
 
-// Present and resize serialize SDK calls. Snapshot the mode and formats as
-// one value without holding the lock across Streamline callbacks.
-static GIVEN: Mutex<(u32, Option<DlssgFormats>)> = Mutex::new((0, None));
+/// Whether Streamline ever had DLSS-G enabled in this process (even if later
+/// paused or switched off). `before_resize` uses this so resize teardown never
+/// skips releasing swap-chain references when `SL_EACH == 0`.
+static DLSSG_EVER_ON: AtomicBool = AtomicBool::new(false);
 
-fn given() -> std::sync::MutexGuard<'static, (u32, Option<DlssgFormats>)> {
-    GIVEN.lock().unwrap_or_else(|e| e.into_inner())
+pub(crate) fn dlssg_ever_enabled() -> bool {
+    DLSSG_EVER_ON.load(Relaxed)
 }
 
 /// If Streamline rejected a higher requested `num_frames_to_generate` (e.g.
@@ -1240,14 +1417,21 @@ fn dlssg_key(on: bool, count: u32, retain: bool) -> u32 {
     1 + count + u32::from(on) * 8 + u32::from(!on && !retain) * 16
 }
 
-/// DLSS-G on with the tagged formats, or off (`None`) using the last formats,
-/// for the presents after this; given only where it changes. Temporary pauses retain
-/// resources for a fast restart. Leaving DLSS-G releases them.
-/// Returns `Some(active_count)` on success (possibly stepped down to what the
-/// card supports), or `None` if Streamline refused even 1 generated frame.
-pub(crate) fn dlssg(formats: Option<DlssgFormats>, count: u32, retain: bool) -> Option<u32> {
+const fn dlssg_flags(retain: bool) -> u32 {
+    if retain { RETAIN_RESOURCES_WHEN_OFF } else { 0 }
+}
+
+/// Internal `slDLSSGSetOptions` helper run under `SDK_LOCK`.
+/// Returns `Ok((active_count, set_options_called, last_result, stepped_down))`
+/// or `Err(failed_result)`.
+fn dlssg_locked(
+    state: &mut SdkState,
+    api: &Api,
+    formats: Option<DlssgFormats>,
+    count: u32,
+    retain: bool,
+) -> Result<(u32, bool, i32, Option<(u32, u32)>), i32> {
     let on = formats.is_some();
-    let api = api()?;
     let requested = count.max(1);
     let effective = if on {
         let cap = STEPPED_DOWN_MAX.load(Relaxed);
@@ -1256,11 +1440,11 @@ pub(crate) fn dlssg(formats: Option<DlssgFormats>, count: u32, retain: bool) -> 
         requested
     };
     let key = dlssg_key(on, effective, retain);
-    let (last_key, last_formats) = *given();
-    let formats = formats.or(last_formats)
+    let formats = formats
+        .or(state.given_formats)
         .unwrap_or_else(|| normalize_dlssg_formats(DXGI_FORMAT(0), DXGI_FORMAT(0), DXGI_FORMAT(0)));
-    if last_key == key && last_formats == Some(formats) {
-        return Some(effective);
+    if state.given_key == key && state.given_formats == Some(formats) {
+        return Ok((effective, false, RESULT_OK, None));
     }
     let viewport = viewport();
     let mut try_count = effective;
@@ -1269,7 +1453,7 @@ pub(crate) fn dlssg(formats: Option<DlssgFormats>, count: u32, retain: bool) -> 
             base: Base::new(Guid(0xfac5f1cb, 0x2dfd, 0x4f36, [0xa1, 0xe6, 0x3a, 0x9e, 0x86, 0x52, 0x56, 0xc5]), 5),
             mode: u32::from(on),
             num_frames_to_generate: try_count,
-            flags: if retain { RETAIN_RESOURCES_WHEN_OFF } else { 0 },
+            flags: dlssg_flags(retain),
             dynamic_res_width: 0,
             dynamic_res_height: 0,
             num_back_buffers: 0,
@@ -1288,57 +1472,257 @@ pub(crate) fn dlssg(formats: Option<DlssgFormats>, count: u32, retain: bool) -> 
             enable_user_interface_recomposition: 0,
             dynamic_target_frame_rate: 0.0,
         };
-        // SAFETY: options of the SDK's layout, alive for the call.
+        // SAFETY: options of the SDK's layout, alive for the call, serialized under SDK_LOCK.
         let result = unsafe { (api.dlssg_set_options)(&viewport, &options) };
         if dlssg_result_ok(result) {
-            if on && try_count < requested {
-                STEPPED_DOWN_MAX.store(try_count, Relaxed);
-                tracing::info!(
-                    requested,
-                    active = try_count,
-                    "Streamline: stepped DLSS-G generated frame count down to what this card supports"
-                );
+            if on {
+                DLSSG_EVER_ON.store(true, Relaxed);
             }
-            *given() = (dlssg_key(on, try_count, retain), Some(formats));
-            tracing::debug!(on, retain, count = try_count, result, "Streamline: DLSS-G options given");
-            return Some(try_count);
+            let stepped = if on && try_count < requested {
+                STEPPED_DOWN_MAX.store(try_count, Relaxed);
+                Some((requested, try_count))
+            } else {
+                None
+            };
+            state.given_key = dlssg_key(on, try_count, retain);
+            state.given_formats = Some(formats);
+            return Ok((try_count, true, result, stepped));
         }
         if on && try_count > 1 {
             try_count -= 1;
             continue;
         }
-        said("slDLSSGSetOptions", result);
-        return None;
+        return Err(result);
     }
+}
+
+/// Applies DLSS-G options and reports `(active_count, set_options_called)` so
+/// callers can enforce Streamline's "at most one `slDLSSGSetOptions` per frame"
+/// rule even across subsequent tag/constant errors.
+pub(crate) fn dlssg_apply(formats: Option<DlssgFormats>, count: u32, retain: bool) -> Option<(u32, bool)> {
+    let on = formats.is_some();
+    let api = api()?;
+    let outcome = {
+        let mut state = sdk();
+        dlssg_locked(&mut state, api, formats, count, retain)
+    };
+    match outcome {
+        Ok((active, called, result, stepped)) => {
+            if let Some((requested, active)) = stepped {
+                tracing::info!(
+                    requested,
+                    active,
+                    "Streamline: stepped DLSS-G generated frame count down to what this card supports"
+                );
+            }
+            if called {
+                tracing::debug!(on, retain, count = active, result, "Streamline: DLSS-G options given");
+            }
+            Some((active, called))
+        }
+        Err(result) => {
+            said("slDLSSGSetOptions", result);
+            None
+        }
+    }
+}
+
+/// DLSS-G on with the tagged formats, or off (`None`) using the last formats,
+/// for the presents after this; given only where it changes. Temporary pauses retain
+/// resources for a fast restart. Leaving DLSS-G releases them.
+/// Returns `Some(active_count)` on success (possibly stepped down to what the
+/// card supports), or `None` if Streamline refused even 1 generated frame.
+pub(crate) fn dlssg(formats: Option<DlssgFormats>, count: u32, retain: bool) -> Option<u32> {
+    dlssg_apply(formats, count, retain).map(|(active, _)| active)
 }
 
 /// Schedules a clean two-frame off -> on `slDLSSGSetOptions` cycle regardless
-/// of `GIVEN`, recovering DLSS-G after window focus loss (Alt-Tab) or stuck
+/// of cached state, recovering DLSS-G after window focus loss (Alt-Tab) or stuck
 /// retries without calling `slDLSSGSetOptions` twice on the same frame (#227).
 ///
-/// This frame calls `slDLSSGSetOptions(Off)` once and leaves `GIVEN` in the off
-/// state; the next present's `dlssg(Some(formats), count, true)` call sees `GIVEN != on` and
-/// re-enables DLSS-G cleanly on frame N+1. Returns the count for that next
-/// request, or `None` if Streamline is unavailable or refused the off call.
+/// This frame calls `slDLSSGSetOptions(Off)` once and leaves the cached state in
+/// off; the next present's `dlssg(Some(formats), count, true)` call re-enables
+/// DLSS-G cleanly on frame N+1. Returns the count for that next request, or
+/// `None` if Streamline is unavailable or refused the off call.
 pub(crate) fn dlssg_rearm(count: u32) -> Option<u32> {
-    // A failed off call must also invalidate the cached on state so the
-    // next present retries instead of reporting a cache hit.
-    given().0 = 0;
-    dlssg(None, 1, true)?;
-    let requested = count.clamp(1, 3);
-    let cap = STEPPED_DOWN_MAX.load(Relaxed);
-    Some(if cap > 0 { requested.min(cap) } else { requested })
+    let api = api()?;
+    let outcome = {
+        let mut state = sdk();
+        // A failed off call must also invalidate the cached on state so the
+        // next present retries instead of reporting a cache hit.
+        state.given_key = 0;
+        dlssg_locked(&mut state, api, None, 1, true)
+    };
+    match outcome {
+        Ok((_, _, result, _)) => {
+            tracing::debug!(on = false, retain = true, count = 1, result, "Streamline: DLSS-G re-arm off given");
+            let requested = count.clamp(1, 3);
+            let cap = STEPPED_DOWN_MAX.load(Relaxed);
+            Some(if cap > 0 { requested.min(cap) } else { requested })
+        }
+        Err(result) => {
+            said("slDLSSGSetOptions", result);
+            None
+        }
+    }
 }
 
-/// Turns DLSS-G off cleanly before `IDXGISwapChain::ResizeBuffers` so
-/// Streamline releases its swap-chain references before resize, and resets
-/// `GIVEN` so the next present re-applies options.
+/// Turns DLSS-G off with `retain = false` (`flags = 0`) before
+/// `IDXGISwapChain::ResizeBuffers` so Streamline releases all swap-chain
+/// references before resize, and resets the cached options key so the next
+/// present re-applies options.
 pub(crate) fn resizing() {
-    if !active() {
-        return;
+    let Some(api) = api() else { return };
+    let outcome = {
+        let mut state = sdk();
+        state.given_key = 0;
+        let outcome = dlssg_locked(&mut state, api, None, 1, false);
+        state.given_key = 0;
+        outcome
+    };
+    match outcome {
+        Ok((_, _, result, _)) => {
+            tracing::debug!(on = false, retain = false, count = 1, result, "Streamline: DLSS-G released for resize");
+        }
+        Err(result) => said("slDLSSGSetOptions", result),
     }
-    let _ = dlssg(None, 1, true);
-    given().0 = 0;
+}
+
+/// Bounded wait outcome for a D3D12 GPU completion fence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FenceWait {
+    Completed,
+    DeviceRemoved,
+    TimedOut(u64),
+}
+
+fn wait_fence_poll(
+    target: u64,
+    deadline: Instant,
+    mut now: impl FnMut() -> Instant,
+    mut observe: impl FnMut() -> u64,
+    mut sleep: impl FnMut(Duration),
+) -> FenceWait {
+    loop {
+        let at = now();
+        let value = observe();
+        if value == u64::MAX {
+            return FenceWait::DeviceRemoved;
+        }
+        if value >= target {
+            return FenceWait::Completed;
+        }
+        if at >= deadline {
+            return FenceWait::TimedOut(value);
+        }
+        sleep((deadline - at).min(Duration::from_micros(200)));
+    }
+}
+
+/// Waits for `fence` to reach `target` using a Win32 event with a bounded
+/// timeout, falling back to a bounded poll if event registration fails.
+pub(crate) fn wait_d3d12_fence(fence: &ID3D12Fence, target: u64, timeout: Duration) -> FenceWait {
+    use windows::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    if target == 0 {
+        return FenceWait::Completed;
+    }
+    // SAFETY: live ID3D12Fence.
+    let completed = unsafe { fence.GetCompletedValue() };
+    if completed == u64::MAX {
+        return FenceWait::DeviceRemoved;
+    }
+    if completed >= target {
+        return FenceWait::Completed;
+    }
+    let timeout_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX).max(1);
+    // SAFETY: unnamed auto-reset Win32 event owned until dropped.
+    let raw_event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+    if !raw_event.is_null() {
+        // SAFETY: freshly created valid Win32 event handle.
+        let event = unsafe { OwnedHandle::from_raw_handle(raw_event) };
+        // SAFETY: live fence and event handle alive through WaitForSingleObject.
+        if unsafe { fence.SetEventOnCompletion(target, HANDLE(event.as_raw_handle())) }.is_ok() {
+            // SAFETY: valid event handle with bounded timeout.
+            unsafe { WaitForSingleObject(event.as_raw_handle(), timeout_ms) };
+            // SAFETY: live ID3D12Fence.
+            let after = unsafe { fence.GetCompletedValue() };
+            return if after == u64::MAX {
+                FenceWait::DeviceRemoved
+            } else if after >= target {
+                FenceWait::Completed
+            } else {
+                FenceWait::TimedOut(after)
+            };
+        }
+    }
+    let start = Instant::now();
+    let deadline = start.checked_add(timeout).unwrap_or(start);
+    wait_fence_poll(
+        target,
+        deadline,
+        Instant::now,
+        // SAFETY: live ID3D12Fence.
+        || unsafe { fence.GetCompletedValue() },
+        std::thread::sleep,
+    )
+}
+
+/// Queries `slDLSSGGetState` and waits (with a bounded timeout) on Streamline's
+/// `inputs_processing_completion_fence` when
+/// `last_present_inputs_processing_completion_fence_value > 0`, ensuring the
+/// GPU has finished reading tagged inputs before resize or teardown.
+pub(crate) fn wait_dlssg_inputs_done() {
+    const TIMEOUT: Duration = Duration::from_secs(2);
+    let Some(api) = api() else { return };
+    let pending = {
+        let _sdk = sdk();
+        let mut state = DlssgState {
+            base: Base::new(Guid(0xcc8ac8e1, 0xa179, 0x44f5, [0x97, 0xfa, 0xe7, 0x41, 0x12, 0xf9, 0xbc, 0x61]), 4),
+            estimated_vram_usage_in_bytes: 0,
+            status: 0,
+            min_width_or_height: 0,
+            num_frames_actually_presented: 0,
+            num_frames_to_generate_max: 0,
+            reserved4: 0,
+            is_vsync_support_available: 0,
+            inputs_processing_completion_fence: std::ptr::null_mut(),
+            last_present_inputs_processing_completion_fence_value: 0,
+            is_dynamic_mfg_supported: 0,
+        };
+        let viewport = viewport();
+        // SAFETY: a state of the SDK's layout for it to write; no options.
+        let result = unsafe { (api.dlssg_get_state)(&viewport, &mut state, std::ptr::null()) };
+        if dlssg_result_ok(result)
+            && !state.inputs_processing_completion_fence.is_null()
+            && state.last_present_inputs_processing_completion_fence_value > 0
+        {
+            // SAFETY: Streamline returned a live borrowed ID3D12Fence*; clone
+            // (AddRef) via ManuallyDrop so our wait owns a reference after
+            // releasing SDK_LOCK without releasing Streamline's reference.
+            let fence = unsafe {
+                std::mem::ManuallyDrop::new(ID3D12Fence::from_raw(state.inputs_processing_completion_fence)).clone()
+            };
+            Some((fence, state.last_present_inputs_processing_completion_fence_value))
+        } else {
+            None
+        }
+    };
+    let Some((fence, target)) = pending else { return };
+    match wait_d3d12_fence(&fence, target, TIMEOUT) {
+        FenceWait::Completed => {}
+        FenceWait::DeviceRemoved => {
+            tracing::warn!(target, "Streamline: DLSS-G inputs fence observed device removed during teardown");
+        }
+        FenceWait::TimedOut(observed) => {
+            tracing::warn!(
+                target,
+                observed,
+                timeout_ms = TIMEOUT.as_millis() as u64,
+                "Streamline: timed out waiting for DLSS-G inputs_processing_completion_fence"
+            );
+        }
+    }
 }
 
 /// Whether Streamline reported DLSS-G VSync support (`is_vsync_support_available`):
@@ -1373,8 +1757,11 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
         is_dynamic_mfg_supported: 0,
     };
     let viewport = viewport();
-    // SAFETY: a state of the SDK's layout for it to write; no options.
-    let result = unsafe { (api.dlssg_get_state)(&viewport, &mut state, std::ptr::null()) };
+    let result = {
+        let _sdk = sdk();
+        // SAFETY: a state of the SDK's layout for it to write; no options.
+        unsafe { (api.dlssg_get_state)(&viewport, &mut state, std::ptr::null()) }
+    };
     if dlssg_result_ok(result) {
         if result == RESULT_WARN_OUT_OF_VRAM {
             static WARNED_VRAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1584,5 +1971,215 @@ mod tests {
     fn dlssg_rearm_fails_without_streamline() {
         assert!(super::api().is_none());
         assert_eq!(super::dlssg_rearm(2), None);
+    }
+
+    #[test]
+    fn preference_flags_match_streamline_sl_h() {
+        const _: () = {
+            assert!(super::DISABLE_CL_STATE_TRACKING == 1 << 0);
+            assert!(super::DISABLE_DEBUG_TEXT == 1 << 1);
+            assert!(super::USE_MANUAL_HOOKING == 1 << 2);
+            assert!(super::USE_DXGI_FACTORY_PROXY == 1 << 5);
+            assert!(super::USE_FRAME_BASED_RESOURCE_TAGGING == 1 << 7);
+        };
+        assert_eq!(super::DISABLE_CL_STATE_TRACKING, 1 << 0);
+        assert_eq!(super::DISABLE_DEBUG_TEXT, 1 << 1);
+        assert_eq!(super::USE_MANUAL_HOOKING, 1 << 2);
+        assert_eq!(super::USE_DXGI_FACTORY_PROXY, 1 << 5);
+        assert_eq!(super::USE_FRAME_BASED_RESOURCE_TAGGING, 1 << 7);
+    }
+
+    #[test]
+    fn resizing_passes_zero_flags_not_retain() {
+        assert_eq!(super::dlssg_flags(false), 0);
+        assert_eq!(super::dlssg_flags(true), super::RETAIN_RESOURCES_WHEN_OFF);
+        let source = include_str!("streamline.rs").split("mod tests").next().unwrap();
+        let resizing = source.split("pub(crate) fn resizing()").nth(1).unwrap();
+        let body = resizing.split("\n}").next().unwrap();
+        assert!(body.contains("dlssg_locked(&mut state, api, None, 1, false)"), "{body}");
+    }
+
+    #[test]
+    fn token_cache_reuses_per_frame_and_evicts_oldest() {
+        let mut cache = super::TokenCache::new();
+        let calls = std::cell::Cell::new(0usize);
+        let fetch = |index: u32| {
+            calls.set(calls.get() + 1);
+            Some((0x1000 + index as usize * 16) as super::Token)
+        };
+        // Frame 0 clamps to index 1; repeated lookups hit the cache without re-fetching.
+        let t1 = cache.get_or_fetch(0, fetch).unwrap();
+        for _ in 0..6 {
+            assert_eq!(cache.get_or_fetch(1, fetch), Some(t1));
+        }
+        assert_eq!(calls.get(), 1);
+
+        // Interleaved Update (frame N+2) and Present (frame N) lookups reuse tokens.
+        let t2 = cache.get_or_fetch(2, fetch).unwrap();
+        let t3 = cache.get_or_fetch(3, fetch).unwrap();
+        assert_eq!(cache.get_or_fetch(1, fetch), Some(t1));
+        assert_eq!(cache.get_or_fetch(2, fetch), Some(t2));
+        assert_eq!(cache.get_or_fetch(3, fetch), Some(t3));
+        assert_eq!(calls.get(), 3);
+
+        // A failed fetch is not cached.
+        assert_eq!(cache.get_or_fetch(4, |_| None), None);
+        let t4 = cache.get_or_fetch(4, fetch).unwrap();
+        assert_eq!(cache.get_or_fetch(4, fetch), Some(t4));
+        assert_eq!(calls.get(), 4);
+
+        // Filling past TOKEN_CACHE_CAP evicts the oldest entry (frame 1).
+        for f in 5..=(super::TOKEN_CACHE_CAP as u64 + 2) {
+            cache.get_or_fetch(f, fetch).unwrap();
+        }
+        let before = calls.get();
+        assert_eq!(cache.get_or_fetch(1, fetch), Some(t1));
+        assert_eq!(calls.get(), before + 1);
+    }
+
+    #[test]
+    fn sdk_serialization_does_not_overlap_and_sleep_never_blocks_present() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use std::sync::{Arc, Mutex, mpsc::channel};
+        let state = Arc::new(Mutex::new(super::SdkState::new()));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let token_fetches = Arc::new(AtomicUsize::new(0));
+        let (sleep_entered_tx, sleep_entered_rx) = channel();
+        let (sleep_release_tx, sleep_release_rx) = channel();
+
+        std::thread::scope(|scope| {
+            // Simulate Update thread fetching a token under SDK_LOCK then blocking in slReflexSleep.
+            let state_u = state.clone();
+            let active_u = active.clone();
+            let max_u = max_active.clone();
+            let fetches_u = token_fetches.clone();
+            scope.spawn(move || {
+                let tok = {
+                    let mut guard = state_u.lock().unwrap();
+                    let cur = active_u.fetch_add(1, SeqCst) + 1;
+                    max_u.fetch_max(cur, SeqCst);
+                    let t = guard.tokens.get_or_fetch(7, |idx| {
+                        fetches_u.fetch_add(1, SeqCst);
+                        Some((0x2000 + idx as usize) as super::Token)
+                    });
+                    active_u.fetch_sub(1, SeqCst);
+                    t
+                };
+                assert!(tok.is_some());
+                // Released SDK_LOCK before blocking sleep.
+                sleep_entered_tx.send(()).unwrap();
+                sleep_release_rx.recv().unwrap();
+            });
+
+            sleep_entered_rx.recv().unwrap();
+            // Present & Submit threads run serialized SDK calls while Update is sleeping.
+            for _ in 0..4 {
+                let state_p = state.clone();
+                let active_p = active.clone();
+                let max_p = max_active.clone();
+                let fetches_p = token_fetches.clone();
+                scope.spawn(move || {
+                    for _ in 0..16 {
+                        let mut guard = state_p.lock().unwrap();
+                        let cur = active_p.fetch_add(1, SeqCst) + 1;
+                        max_p.fetch_max(cur, SeqCst);
+                        let tok = guard.tokens.get_or_fetch(7, |idx| {
+                            fetches_p.fetch_add(1, SeqCst);
+                            Some((0x2000 + idx as usize) as super::Token)
+                        });
+                        assert_eq!(tok, Some(0x2007 as super::Token));
+                        std::thread::yield_now();
+                        active_p.fetch_sub(1, SeqCst);
+                    }
+                });
+            }
+            sleep_release_tx.send(()).unwrap();
+        });
+        assert_eq!(max_active.load(SeqCst), 1, "SDK calls must be strictly serialized");
+        assert_eq!(token_fetches.load(SeqCst), 1, "frame 7 token fetched once across threads");
+    }
+
+    #[test]
+    fn optional_tag_transitions_emit_null_clear_only_after_set() {
+        use super::OptionalTag::{ClearNull, Omit, Set};
+        use super::{
+            BUFFER_DEPTH, BUFFER_DISTORTION, BUFFER_HUDLESS, BUFFER_MOTION_VECTORS, Base, Extent, Guid, Resource,
+            build_resource_tags, optional_tag_action,
+        };
+        assert_eq!(optional_tag_action(false, false), Omit);
+        assert_eq!(optional_tag_action(true, false), Set);
+        assert_eq!(optional_tag_action(true, true), Set);
+        assert_eq!(optional_tag_action(false, true), ClearNull);
+
+        let dummy_res = || Resource {
+            base: Base::new(Guid(0, 0, 0, [0; 8]), 1),
+            kind: 0,
+            native: std::ptr::null_mut(),
+            memory: std::ptr::null_mut(),
+            view: std::ptr::null_mut(),
+            state: 0,
+            width: 1920,
+            height: 1080,
+            native_format: 0,
+            mip_levels: 1,
+            array_layers: 1,
+            gpu_virtual_address: 0,
+            flags: 0,
+            usage: 0,
+            internal_flags: 0,
+            reserved: 0,
+        };
+        let ext = Extent { top: 0, left: 0, width: 1920, height: 1080 };
+        let (mut d, mut v, mut h, mut f) = (dummy_res(), dummy_res(), dummy_res(), dummy_res());
+
+        // Frame 1: neither optional tag present or previously set -> only depth + mvec.
+        let (tags, count, ha, da) = build_resource_tags(&mut d, ext, &mut v, ext, None, None, false, false);
+        assert_eq!((count, ha, da), (2, Omit, Omit));
+        assert_eq!((tags[0].kind, tags[1].kind), (BUFFER_DEPTH, BUFFER_MOTION_VECTORS));
+
+        // Frame 2: both hudless and distortion set -> 4 non-null tags.
+        let (tags, count, ha, da) =
+            build_resource_tags(&mut d, ext, &mut v, ext, Some((&mut h, ext)), Some((&mut f, ext)), false, false);
+        assert_eq!((count, ha, da), (4, Set, Set));
+        assert_eq!((tags[2].kind, tags[3].kind), (BUFFER_HUDLESS, BUFFER_DISTORTION));
+        assert!(!tags[2].resource.is_null() && !tags[3].resource.is_null());
+
+        // Frame 3: both transition Some -> None -> explicit null-resource clear tags!
+        let (tags, count, ha, da) = build_resource_tags(&mut d, ext, &mut v, ext, None, None, true, true);
+        assert_eq!((count, ha, da), (4, ClearNull, ClearNull));
+        assert_eq!((tags[2].kind, tags[3].kind), (BUFFER_HUDLESS, BUFFER_DISTORTION));
+        assert!(tags[2].resource.is_null() && tags[3].resource.is_null());
+        assert_eq!((tags[2].extent.width, tags[3].extent.width), (0, 0));
+
+        // Frame 4: steady None after clear -> omitted again (back to 2 tags).
+        let (_tags, count, ha, da) = build_resource_tags(&mut d, ext, &mut v, ext, None, None, false, false);
+        assert_eq!((count, ha, da), (2, Omit, Omit));
+    }
+
+    #[test]
+    fn wait_fence_poll_handles_completed_removed_and_timeout() {
+        use super::{Duration, FenceWait, Instant, wait_fence_poll};
+        let now = Instant::now();
+        assert_eq!(wait_fence_poll(5, now, || now, || 5, |_| panic!()), FenceWait::Completed);
+        assert_eq!(wait_fence_poll(5, now, || now, || 6, |_| panic!()), FenceWait::Completed);
+        assert_eq!(wait_fence_poll(5, now, || now, || u64::MAX, |_| panic!()), FenceWait::DeviceRemoved);
+        assert_eq!(wait_fence_poll(5, now, || now, || 4, |_| panic!()), FenceWait::TimedOut(4));
+
+        let clock = std::cell::Cell::new(now);
+        let deadline = now + Duration::from_micros(300);
+        let mut sleeps = Vec::new();
+        let outcome = wait_fence_poll(
+            5,
+            deadline,
+            || clock.get(),
+            || if clock.get() >= deadline { 5 } else { 4 },
+            |d| {
+                sleeps.push(d.as_micros());
+                clock.set(clock.get() + d);
+            },
+        );
+        assert_eq!(outcome, FenceWait::Completed);
+        assert_eq!(sleeps, [200, 100]);
     }
 }

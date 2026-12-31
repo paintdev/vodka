@@ -11,8 +11,10 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+pub mod beer;
 pub mod firstperson;
 mod host;
+pub mod mapmark;
 pub mod modules;
 pub mod mouselook;
 pub mod native_actions;
@@ -25,8 +27,11 @@ pub mod settings;
 // default endpoint refuses it, which otherwise leaves the game silent.
 pub mod spatial_fallback;
 pub mod vehicle;
-// Ported from vodka-rdna (GPL-3.0-or-later): stabilizes water disturber order.
 pub mod water_order;
+
+#[cfg(test)]
+#[path = "../../../scripts/tests/title_image.rs"]
+mod title_image;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
@@ -45,6 +50,7 @@ pub use larp_gpu::console;
 pub use larp_gpu::copyback;
 pub use larp_gpu::descriptor::translate_as_host;
 pub use larp_gpu::reflex;
+pub use larp_gpu::antilag;
 pub use larp_gpu::nvprofile;
 pub use modules::xmem::alias_pool_pages;
 pub use larp_gpu::title_wc_heap;
@@ -81,6 +87,37 @@ pub(crate) fn abort_lost_return(site: &str) -> ! {
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     std::process::abort()
+}
+
+/// Copies a `T` from our own process via `ReadProcessMemory`, returning `None`
+/// instead of faulting (`0xC0000005`) if the title unmapped, freed, or
+/// reprotected the page concurrently on another thread.
+pub(crate) fn safe_read<T: Copy>(addr: usize) -> Option<T> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if addr < 0x1_0000 || (addr >> 47) != 0 {
+        return None;
+    }
+    let mut out = std::mem::MaybeUninit::<T>::uninit();
+    let mut got = 0usize;
+    let len = size_of::<T>();
+    // SAFETY: `out` has room for `len` bytes; `ReadProcessMemory` safely
+    // validates page readability without raising an access violation.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            addr as *const std::ffi::c_void,
+            out.as_mut_ptr().cast(),
+            len,
+            &mut got,
+        )
+    };
+    if ok != 0 && got == len {
+        // SAFETY: `ReadProcessMemory` initialized all `len` bytes of `out`.
+        Some(unsafe { out.assume_init() })
+    } else {
+        None
+    }
 }
 
 /// Resolves a title's imports against our runtime and the host.

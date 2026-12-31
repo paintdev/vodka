@@ -8,7 +8,14 @@ use crate::{
     process::command,
 };
 use anyhow::{Context, Result, bail};
-use std::path::Path;
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 use windows::{
     Wdk::Graphics::Direct3D::{
         D3DKMT_CLOSEADAPTER, D3DKMT_OPENADAPTERFROMLUID, D3DKMT_QUERYADAPTERINFO,
@@ -152,7 +159,6 @@ pub(crate) fn facts(runner: Option<&Path>) -> Facts {
             facts.ram_gb = memory.ullTotalPhys as f64 / (1u64 << 30) as f64;
         }
     }
-    facts.memory_layout = crate::memory::layout(crate::memory::detect());
     facts
 }
 
@@ -526,7 +532,7 @@ pub(crate) fn check_controllers(procs: &[String]) -> Check {
             "remappers",
             title,
             Status::Ok,
-            "None running. If buttons still feel swapped, turn off Steam Input for VODKA REVIVED (when added to Steam) and the controller's own remap app (e.g. SCUF).",
+            "None running. If buttons still feel swapped, turn off Steam Input for VODKA (when added to Steam) and the controller's own remap app (e.g. SCUF).",
         )
     } else {
         Check::new(
@@ -534,7 +540,7 @@ pub(crate) fn check_controllers(procs: &[String]) -> Check {
             title,
             Status::Warn,
             format!(
-                "{} running: it can swap triggers and bumpers or send each button twice. Close it while playing (VODKA REVIVED reads Xbox, PlayStation and most pads directly).",
+                "{} running: it can swap triggers and bumpers or send each button twice. Close it while playing (VODKA reads Xbox, PlayStation and most pads directly).",
                 found.join(", ")
             ),
         )
@@ -599,25 +605,161 @@ pub(crate) fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
     Check::new("memory", title, status, notes.join(" "))
 }
 
-pub(crate) fn check_memory_channels(facts: &Facts) -> Option<Check> {
-    use crate::memory::ChannelLayout;
-    let title = "Memory channels";
-    match facts.memory_layout {
-        ChannelLayout::Single => Some(Check::new(
-            "ramchannels",
+/// WHEA-Logger events that report CPU or memory hardware errors (fatal
+/// machine check 18, corrected machine check 19, corrected memory error 47).
+/// Event 17 is left out: it is the generic corrected-error event, mostly
+/// PCI Express root port errors, which do not point at CPU or RAM. Unstable
+/// CPUs and RAM (overclocks, XMP/EXPO, PBO) crash shader preparation and the
+/// game in drivers or ntdll, which looks like a GPU driver or VODKA crash
+/// (skuza-oss/vodka#3505 on GitHub).
+const WHEA_IDS: &[u32] = &[18, 19, 47];
+pub(crate) const WHEA_DAYS: u64 = 7;
+
+/// Counts WHEA hardware-error events in `wevtutil qe /f:xml` output. The XML
+/// form is not localized, unlike the text form.
+pub(crate) fn whea_count(xml: &str) -> usize {
+    xml.split("<EventID")
+        .skip(1)
+        .filter_map(|rest| {
+            let value = rest.split_once('>')?.1.split_once('<')?.0;
+            value.trim().parse::<u32>().ok()
+        })
+        .filter(|id| WHEA_IDS.contains(id))
+        .count()
+}
+
+/// WHEA hardware errors in the System log over the last `hours`; `None` when
+/// the log could not be read.
+pub(crate) fn whea_errors(hours: u64) -> Option<usize> {
+    let ids = WHEA_IDS
+        .iter()
+        .map(|id| format!("EventID={id}"))
+        .collect::<Vec<_>>()
+        .join(" or ");
+    let query = format!(
+        "/q:*[System[Provider[@Name='Microsoft-Windows-WHEA-Logger'] and ({ids}) and TimeCreated[timediff(@SystemTime) <= {}]]]",
+        hours * 3_600_000
+    );
+    let mut cmd = command(system_directory()?.join("wevtutil.exe"));
+    cmd.args(["qe", "System", &query, "/f:xml", "/c:500"]);
+    let out = output_within(cmd, WHEA_WAIT)?;
+    Some(whea_count(&String::from_utf8_lossy(&out)))
+}
+
+/// Where Windows says the game crashed within the last two minutes: the module's
+/// file name and the offset in it. A fast-fail (0xC0000409 from a driver or a
+/// library that stopped itself) skips every handler in the process, so the game
+/// cannot report it.
+pub(crate) fn recorded_crash(exe: &str) -> Option<(String, u64)> {
+    let query = "/q:*[System[Provider[@Name='Application Error'] and (EventID=1000) and TimeCreated[timediff(@SystemTime) <= 120000]]]";
+    // The entry can follow the end of the process by a moment.
+    for attempt in 0..3 {
+        if attempt != 0 {
+            thread::sleep(Duration::from_millis(700));
+        }
+        let mut cmd = command(system_directory()?.join("wevtutil.exe"));
+        cmd.args(["qe", "Application", query, "/f:xml", "/rd:true", "/c:8"]);
+        let found = recorded_crash_in(&String::from_utf8_lossy(&output_within(cmd, WHEA_WAIT)?), exe);
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+/// The newest entry of `exe` in `wevtutil qe /f:xml` output, newest first.
+/// Only the module's name is taken, never its path.
+fn recorded_crash_in(xml: &str, exe: &str) -> Option<(String, u64)> {
+    let field = |event: &str, name: &str| {
+        let at = [format!("<Data Name='{name}'>"), format!("<Data Name=\"{name}\">")]
+            .iter()
+            .find_map(|tag| event.split_once(tag.as_str()))?
+            .1;
+        Some(at.split_once('<')?.0.trim().to_owned())
+    };
+    xml.split("<Event ").skip(1).find_map(|event| {
+        let app = field(event, "AppName")?;
+        if !app.eq_ignore_ascii_case(exe) {
+            return None;
+        }
+        let module = field(event, "ModuleName")?.to_ascii_lowercase();
+        let plain = !module.is_empty() && module.len() <= 80 && !module.contains(['/', '\\', '&']);
+        let offset = u64::from_str_radix(field(event, "FaultingOffset")?.trim_start_matches("0x"), 16).ok()?;
+        plain.then_some((module, offset))
+    })
+}
+
+/// A crashed run stays active until this query answers, so a stuck Event Log
+/// service must not hold it.
+const WHEA_WAIT: Duration = Duration::from_secs(3);
+
+fn system_directory() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let mut buffer = [0; 260];
+    // SAFETY: writes at most the buffer and returns the length without the
+    // terminator, or the size it needs.
+    let length = unsafe { windows::Win32::System::SystemInformation::GetSystemDirectoryW(Some(&mut buffer)) };
+    let path = buffer.get(..length as usize).filter(|path| !path.is_empty())?;
+    Some(std::ffi::OsString::from_wide(path).into())
+}
+
+/// What `cmd` prints if it succeeds within `limit`. The caller never waits
+/// longer: starting, stopping and reaping the program happen on another thread.
+fn output_within(cmd: Command, limit: Duration) -> Option<Vec<u8>> {
+    let (done, result) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = done.send(run_within(cmd, limit));
+    });
+    result.recv_timeout(limit).ok().flatten()
+}
+
+/// Runs `cmd` and stops it at `limit`. Returns only once it has ended.
+fn run_within(mut cmd: Command, limit: Duration) -> Option<Vec<u8>> {
+    let deadline = Instant::now() + limit;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    // Read while it runs: a full pipe would stop it.
+    let (send, text) = mpsc::channel();
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if stdout.read_to_end(&mut bytes).is_ok() {
+            let _ = send.send(bytes);
+        }
+    });
+    let text = text.recv_timeout(limit).ok();
+    while text.is_some() && Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(status)) => return text.filter(|_| status.success()),
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
+}
+
+pub(crate) fn whea_check(count: Option<usize>) -> Check {
+    let title = "CPU and RAM stability";
+    match count {
+        Some(0) => Check::new(
+            "whea",
+            title,
+            Status::Ok,
+            "No hardware errors logged by Windows in the last 7 days.",
+        ),
+        Some(n) => Check::new(
+            "whea",
             title,
             Status::Warn,
-            "Single-channel RAM detected (1 socketed module). Dual-channel RAM significantly improves CPU performance and reduces frame-time stutter.",
-        )),
-        ChannelLayout::SameChannel(channel) => Some(Check::new(
-            "ramchannels",
-            title,
-            Status::Warn,
-            format!(
-                "All installed RAM modules are on channel {channel} (single-channel mode). Move one module to another channel slot for dual-channel bandwidth."
-            ),
-        )),
-        ChannelLayout::Multi { .. } | ChannelLayout::Unknown => None,
+            format!("{n} hardware errors logged by Windows (WHEA-Logger) in the last 7 days. An unstable CPU or RAM (overclock, XMP/EXPO, PBO) causes random crashes, often during shader preparation. Reset the BIOS to defaults or lower the CPU clock before changing drivers."),
+        ),
+        None => Check::new("whea", title, Status::Info, "Could not be checked."),
     }
 }
 
@@ -672,6 +814,7 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
         } else {
             checks.extend(check_nvprofile(&facts, exe, root));
         }
+        checks.extend(super::driver_cache::check(&facts, &config.paths.cache_dir));
         checks.extend(check_gpu_preference(&facts, exe));
     }
     checks.extend(check_hags(&facts));
@@ -680,7 +823,8 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
     checks.push(check_controllers(&procs));
     checks.extend(check_overlays(&procs));
     checks.push(check_memory(&facts, &config.paths.cache_dir));
-    checks.extend(check_memory_channels(&facts));
+    checks.push(whea_check(whea_errors(WHEA_DAYS * 24)));
+    checks.extend(crate::pcsetup::check_memory_channels(crate::memory::detect()));
     checks
 }
 
@@ -731,7 +875,7 @@ pub(crate) fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
         }
         SetupFix::GpuPref(exe) => {
             set_gpu_pref_high(exe).context("Windows refused the GPU preference.")?;
-            Ok("vodka.exe now runs on the High performance GPU.".into())
+            Ok("vodka.exe uses the High performance GPU from its next start.".into())
         }
         SetupFix::Shaders => crate::pcsetup::shaders::clean_shaders(config, root),
     }
@@ -944,5 +1088,72 @@ mod tests {
         let outer = elevated_powershell_command("Write-Host 'a' \u{2019}b");
         assert!(outer.contains("''a''"), "{outer}");
         assert!(outer.contains("\u{2019}\u{2019}b"), "{outer}");
+    }
+
+    #[test]
+    fn whea_count_reads_cpu_and_memory_error_ids_from_xml() {
+        let event = |id: &str| format!("<Event><System><Provider Name='Microsoft-Windows-WHEA-Logger'/><EventID{id}</EventID></System></Event>");
+        let xml = [">19", " Qualifiers='0'>19", ">17", ">47", ">18", ">46", ">x"]
+            .map(event)
+            .concat();
+        assert_eq!(whea_count(&xml), 4);
+        assert_eq!(whea_count(""), 0);
+    }
+
+    #[test]
+    fn windows_own_entry_names_the_module_of_a_crash_no_handler_saw() {
+        let event = |app: &str, module: &str, offset: &str| format!(
+            "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><EventID>1000</EventID></System><EventData>\
+             <Data Name='AppName'>{app}</Data><Data Name='ModuleName'>{module}</Data><Data Name='ExceptionCode'>c0000409</Data>\
+             <Data Name='FaultingOffset'>{offset}</Data><Data Name='AppPath'>C:\\Users\\someone\\{app}</Data></EventData></Event>"
+        );
+        let xml = [
+            event("other.exe", "other.dll", "0000000000000001"),
+            event("Vodka.exe", "sl.dlss_g.dll", "000000000004a2f0"),
+            event("vodka.exe", "older.dll", "0000000000000002"),
+        ].concat();
+        assert_eq!(recorded_crash_in(&xml, "vodka.exe"), Some(("sl.dlss_g.dll".into(), 0x4a2f0)));
+        assert_eq!(recorded_crash_in(&event("vodka.exe", "a.dll", "x"), "vodka.exe"), None);
+        assert_eq!(recorded_crash_in(&event("vodka.exe", "C:\\Users\\a.dll", "1"), "vodka.exe"), None);
+        assert_eq!(recorded_crash_in("", "vodka.exe"), None);
+    }
+
+    #[test]
+    fn a_stuck_query_is_stopped_and_a_long_answer_is_read_whole() {
+        let system = system_directory().unwrap();
+        assert!(system.join("wevtutil.exe").is_file());
+        let cmd = |name: &str, args: &[&str]| {
+            let mut cmd = command(system.join(name));
+            cmd.args(args);
+            cmd
+        };
+        let stuck = || cmd("ping.exe", &["-n", "60", "127.0.0.1"]);
+        let limit = Duration::from_millis(500);
+        let start = Instant::now();
+        assert_eq!(output_within(stuck(), limit), None);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        // It returns after the program ended, so it stopped the program.
+        let start = Instant::now();
+        assert_eq!(run_within(stuck(), limit), None);
+        assert!(start.elapsed() < Duration::from_secs(20));
+
+        // More than a pipe holds.
+        let dir = tempfile::tempdir().unwrap();
+        let long = dir.path().join("long.txt");
+        std::fs::write(&long, vec![b'x'; 1 << 20]).unwrap();
+        let wait = Duration::from_secs(30);
+        let print = cmd("cmd.exe", &["/d", "/c", "type", long.to_str().unwrap()]);
+        assert_eq!(output_within(print, wait).unwrap().len(), 1 << 20);
+        assert_eq!(output_within(cmd("cmd.exe", &["/d", "/c", "echo partial& exit 9"]), wait), None);
+        assert_eq!(output_within(command(system.join("no-such-program.exe")), wait), None);
+    }
+
+    #[test]
+    fn whea_check_warns_only_on_logged_errors() {
+        assert!(matches!(whea_check(Some(0)).status, Status::Ok));
+        let warn = whea_check(Some(13));
+        assert!(matches!(warn.status, Status::Warn));
+        assert!(warn.detail.starts_with("13 hardware errors"), "{}", warn.detail);
+        assert!(matches!(whea_check(None).status, Status::Info));
     }
 }

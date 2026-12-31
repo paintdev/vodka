@@ -87,6 +87,22 @@ pub(crate) fn existing_subdir(dir: &Path, name: &str) -> Option<PathBuf> {
     (sub.is_absolute() && sub.is_dir()).then_some(sub)
 }
 
+/// On a drive letter that is neither a network share nor a removable drive.
+pub(crate) fn fixed_drive(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    use windows::{Win32::Storage::FileSystem::GetDriveTypeW, core::HSTRING};
+    const DRIVE_FIXED: u32 = 3;
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
+        return false;
+    };
+    let root = HSTRING::from(format!("{}:\\", char::from(letter)));
+    // SAFETY: a terminated root path.
+    unsafe { GetDriveTypeW(&root) == DRIVE_FIXED }
+}
+
 pub(crate) fn save_candidates() -> Vec<(PathBuf, String)> {
     use std::fs;
     let mut candidates: Vec<(PathBuf, String)> = Vec::new();
@@ -133,10 +149,15 @@ pub(crate) fn base_dir(
 }
 
 pub(crate) fn shader_dir(root: &Path) -> Option<PathBuf> {
-    let source_shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
-    [root.join("shader-replace"), source_shaders]
-        .into_iter()
-        .find(|p| p.is_dir())
+    let packaged = root.join("shader-replace");
+    if packaged.is_dir() {
+        return Some(packaged);
+    }
+    // Only a build from a checkout uses its sources. A release has no such folder
+    // on the player's PC and must not hold the path of the PC it was built on.
+    (env!("VODKA_BUILD_ID") == "dev")
+        .then(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace"))
+        .filter(|p| p.is_dir())
 }
 
 pub(crate) use crate::config::validate_path as check_path;

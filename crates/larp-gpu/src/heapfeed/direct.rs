@@ -374,6 +374,10 @@ impl Marks {
         let cut = clock.cut.load(Acquire);
         // P0: between a cut and its execute, as in [`may`].
         let verdict = if clock.executed.load(Acquire) != cut {
+            if stats() {
+                STATS[S_POST_CUT].fetch_add(1, Relaxed);
+                STATS[S_POST_CUT_BYTES].fetch_add((to - from) as u64, Relaxed);
+            }
             Verdict::InFlight
         } else {
             self.check(from, to, finished(), cut)
@@ -425,6 +429,68 @@ static WRITE_ORDER: Mutex<()> = Mutex::new(());
 /// it are counted in [`WRITING`] by its parity until their bytes are written.
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static WRITING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Waiters past their spins and yields, asleep until woken ([`sleep_until`];
+/// `Andbal23/RadeonVI`, GPL-3.0-or-later). Replaces 1 ms sleep polling in
+/// [`wait_written`] with an OS condvar wakeup.
+static SLEEPERS: AtomicU64 = AtomicU64::new(0);
+static WAKE: (Mutex<()>, std::sync::Condvar) = (Mutex::new(()), std::sync::Condvar::new());
+
+/// Sleeps until `ready`, woken by [`wake_sleepers`] after the store that makes
+/// it true (`SeqCst` handshake guarantees no lost wakeup; 1 ms safety ceiling).
+#[cold]
+fn sleep_until(ready: impl Fn() -> bool) {
+    SLEEPERS.fetch_add(1, SeqCst);
+    let mut held = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+    while !ready() {
+        held = WAKE
+            .1
+            .wait_timeout(held, std::time::Duration::from_millis(1))
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+    drop(held);
+    SLEEPERS.fetch_sub(1, SeqCst);
+}
+
+#[inline]
+fn wake_sleepers() {
+    if SLEEPERS.load(SeqCst) != 0 {
+        wake_sleepers_slow();
+    }
+}
+
+#[cold]
+fn wake_sleepers_slow() {
+    let _held = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+    WAKE.1.notify_all();
+}
+
+/// `LARP_HEAP_DIRECT_STATS=1` (diagnostic, default off; `Andbal23/RadeonVI`,
+/// GPL-3.0-or-later): logs a second per-frame summary line splitting
+/// `in_flight` fallbacks between the post-cut window and stripe conflicts,
+/// plus post-cut window and cut-wait durations. Read once.
+pub(super) fn stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_HEAP_DIRECT_STATS").is_ok_and(|v| v.trim() == "1"))
+}
+
+const S_POST_CUT: usize = 0;
+const S_POST_CUT_BYTES: usize = 1;
+const S_WINDOWS: usize = 2;
+const S_WINDOW_NS: usize = 3;
+const S_WINDOW_MAX: usize = 4;
+const S_CUT_WAIT_NS: usize = 5;
+const S_CUT_WAIT_MAX: usize = 6;
+const S_CUT_YIELDED: usize = 7;
+const S_CUT_SLEPT: usize = 8;
+static STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+static CUT_AT: AtomicU64 = AtomicU64::new(0);
+
+fn stat_now() -> u64 {
+    static T0: OnceLock<std::time::Instant> = OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64 + 1
+}
 
 /// Writes in place and bytes; announcements queued instead because of a
 /// mark (copy pending, submission in flight) and bytes; since the last line.
@@ -487,6 +553,10 @@ pub(super) fn may(from: usize, to: usize) -> bool {
     // P0: decided after a cut but before its execute, a write stamped
     // `CUT + 1` would land ahead of that submission's GPU reads.
     if post_cut() {
+        if stats() {
+            STATS[S_POST_CUT].fetch_add(1, Relaxed);
+            STATS[S_POST_CUT_BYTES].fetch_add((to - from) as u64, Relaxed);
+        }
         COUNTS[4].fetch_add(1, Relaxed);
         COUNTS[5].fetch_add((to - from) as u64, Relaxed);
         return false;
@@ -571,7 +641,8 @@ fn drain() {
 /// buffer, drained first ([`drain`]).
 pub(super) fn written(epoch: u64, n: usize) {
     drain();
-    WRITING[(epoch & 1) as usize].fetch_sub(n as u64, Release);
+    WRITING[(epoch & 1) as usize].fetch_sub(n as u64, SeqCst);
+    wake_sleepers();
 }
 
 /// Submission `number` is past its last take of the feed's copies, under the
@@ -581,6 +652,9 @@ pub(super) fn written(epoch: u64, n: usize) {
 /// is first seen by the next one. The epoch whose writes the cut waits for
 /// ([`wait_written`]).
 pub(super) fn cut_locked(number: u64) -> u64 {
+    if stats() {
+        CUT_AT.store(stat_now(), Relaxed);
+    }
     CUT.fetch_max(number, Relaxed);
     EPOCH.fetch_add(1, Relaxed)
 }
@@ -596,6 +670,15 @@ pub(super) fn cut_now() -> u64 {
 /// `Host::submit`); `fetch_max` so a stale fire can never move it back.
 pub(super) fn executed(number: u64) {
     EXECUTED.fetch_max(number, Release);
+    if stats() {
+        let at = CUT_AT.swap(0, Relaxed);
+        if at != 0 {
+            let ns = stat_now().saturating_sub(at);
+            STATS[S_WINDOWS].fetch_add(1, Relaxed);
+            STATS[S_WINDOW_NS].fetch_add(ns, Relaxed);
+            STATS[S_WINDOW_MAX].fetch_max(ns, Relaxed);
+        }
+    }
 }
 
 /// The cut's second epoch bump, for object-direct closes: call while holding
@@ -615,14 +698,29 @@ pub(super) fn write_order() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// Waits until the writes in place of `epoch` (decided before its cut) have
-/// their bytes in the card buffer: a short spin, then yields, then 1 ms sleep
-/// backoff to avoid Windows priority-inversion starvation. The feed's lock is
-/// not held.
+/// their bytes in the card buffer: a short spin, then yields, then an OS
+/// condvar wait woken immediately by [`written`] (avoiding 1 ms sleep polling).
+/// The feed's lock is not held.
 pub(super) fn wait_written(epoch: u64) {
     let writing = &WRITING[(epoch & 1) as usize];
+    if writing.load(Acquire) == 0 {
+        return;
+    }
+    let began = stats().then(stat_now);
+    let (yielded, slept) = wait_written_slow(writing);
+    if let Some(began) = began {
+        let ns = stat_now().saturating_sub(began);
+        STATS[S_CUT_WAIT_NS].fetch_add(ns, Relaxed);
+        STATS[S_CUT_WAIT_MAX].fetch_max(ns, Relaxed);
+        STATS[S_CUT_YIELDED].fetch_add(yielded as u64, Relaxed);
+        STATS[S_CUT_SLEPT].fetch_add(slept as u64, Relaxed);
+    }
+}
+
+fn wait_written_slow(writing: &AtomicU64) -> (bool, bool) {
     for _ in 0..2_000 {
         if writing.load(Acquire) == 0 {
-            return;
+            return (false, false);
         }
         std::hint::spin_loop();
     }
@@ -632,9 +730,11 @@ pub(super) fn wait_written(epoch: u64) {
             yields += 1;
             std::thread::yield_now();
         } else {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            sleep_until(|| writing.load(SeqCst) == 0);
+            return (true, true);
         }
     }
+    (true, false)
 }
 
 /// The meter's line (`heapfeed::line`), when in use.
@@ -659,6 +759,25 @@ pub(super) fn line(frames: f64) {
         c[5] as f64 / 1e6 / frames,
         if all == 0 { 0.0 } else { 100.0 * c[0] as f64 / all as f64 },
     );
+    if stats() {
+        let s: [u64; 9] = std::array::from_fn(|i| STATS[i].swap(0, Relaxed));
+        let ms = |ns: u64| ns as f64 / 1e6;
+        tracing::info!(
+            "the fed graphics heap, why queued and what waited (LARP_HEAP_DIRECT_STATS=1) per frame: \
+             in_flight_by_window={:.1} ({:.3} MB) in_flight_by_stripe={:.1}; windows={:.2} window_ms={:.3} window_max_ms={:.3}; \
+             cut_wait_ms={:.3} cut_wait_max_ms={:.3} cut_yielded={:.2} cut_slept={:.2}",
+            s[S_POST_CUT] as f64 / frames,
+            s[S_POST_CUT_BYTES] as f64 / 1e6 / frames,
+            c[4].saturating_sub(s[S_POST_CUT]) as f64 / frames,
+            s[S_WINDOWS] as f64 / frames,
+            ms(s[S_WINDOW_NS]) / frames,
+            ms(s[S_WINDOW_MAX]),
+            ms(s[S_CUT_WAIT_NS]) / frames,
+            ms(s[S_CUT_WAIT_MAX]),
+            s[S_CUT_YIELDED] as f64 / frames,
+            s[S_CUT_SLEPT] as f64 / frames,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1616,5 +1735,20 @@ mod sharded_tests {
         });
         assert!(counts.iter().all(|&n| n > 1_000), "{counts:?} over {number} submissions");
         println!("in place, behind a copy, seen in flight: {counts:?} over {number} submissions");
+    }
+
+    #[test]
+    fn wait_written_wakes_sleeping_cut_immediately_on_completion() {
+        let epoch = super::EPOCH.load(super::SeqCst) & 1;
+        let writing = &super::WRITING[epoch as usize];
+        writing.fetch_add(1, super::SeqCst);
+        std::thread::scope(|s| {
+            let cut = s.spawn(|| super::wait_written_slow(writing));
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            super::written(epoch, 1);
+            let (yielded, slept) = cut.join().unwrap();
+            assert!(yielded && slept);
+        });
+        assert_eq!(writing.load(super::SeqCst), 0);
     }
 }

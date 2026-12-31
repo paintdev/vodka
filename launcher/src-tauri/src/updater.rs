@@ -21,8 +21,6 @@ mod history;
 mod install;
 pub use history::previous_releases;
 
-pub const REPO: &str = "paintdev/vodka";
-
 /// Read the release stamp without executing the configured runtime.
 pub(crate) fn installed_build_id(path: &Path) -> Option<String> {
     let file = File::open(path).ok()?;
@@ -39,31 +37,9 @@ pub(crate) fn installed_build_id(path: &Path) -> Option<String> {
     Some(std::str::from_utf8(stamp).ok()?.trim_end_matches(';').to_owned())
 }
 
-/// Where releases are published (GitHub for paintdev/vodka).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Source {
-    GitHub,
-}
-
-impl Source {
-    fn name(self) -> &'static str {
-        match self {
-            Source::GitHub => "GitHub",
-        }
-    }
-
-    fn api(self) -> &'static str {
-        match self {
-            Source::GitHub => "https://api.github.com/repos/paintdev/vodka/releases",
-        }
-    }
-
-    fn page(self) -> String {
-        match self {
-            Source::GitHub => format!("https://github.com/{REPO}/releases"),
-        }
-    }
-}
+const RELEASE_HOST: &str = "GitHub";
+const RELEASE_API: &str = "https://api.github.com/repos/paintdev/vodka/releases";
+const RELEASE_PAGE: &str = "https://github.com/paintdev/vodka/releases";
 pub const ASSET_NAME: &str = "vodka-win64.zip";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -83,7 +59,7 @@ pub struct UpdateInfo {
     pub asset_url: Option<String>,
     pub asset_size: Option<u64>,
     pub checksums_url: Option<String>,
-    /// Which release host this came from ("GitHub" or "git.gtahub.st").
+    /// Release metadata host, independent of the ZIP delivery endpoint.
     pub source: String,
 }
 
@@ -97,7 +73,7 @@ pub struct UpdateProgress {
 }
 
 #[derive(Deserialize)]
-struct GitHubRelease {
+struct ReleaseMetadata {
     tag_name: String,
     draft: bool,
     prerelease: bool,
@@ -106,11 +82,11 @@ struct GitHubRelease {
     #[serde(default)]
     html_url: String,
     #[serde(default)]
-    assets: Vec<GitHubAsset>,
+    assets: Vec<ReleaseAsset>,
 }
 
 #[derive(Deserialize)]
-struct GitHubAsset {
+struct ReleaseAsset {
     name: String,
     browser_download_url: String,
     #[serde(default)]
@@ -217,10 +193,11 @@ fn parse_semver(raw: &str) -> Option<SemVer> {
 }
 
 pub fn is_newer(current: &str, latest: &str) -> bool {
-    match (parse_semver(current), parse_semver(latest)) {
-        (Some(cur), Some(lat)) => lat > cur,
-        _ => false,
-    }
+    compare_versions(current, latest) == Some(Ordering::Less)
+}
+
+pub(crate) fn compare_versions(current: &str, latest: &str) -> Option<Ordering> {
+    Some(parse_semver(current)?.cmp(&parse_semver(latest)?))
 }
 
 fn parse_checksum(contents: &str, filename: &str) -> Option<String> {
@@ -247,40 +224,33 @@ fn parse_checksum(contents: &str, filename: &str) -> Option<String> {
 }
 
 fn allowed_update_url(url: &str) -> bool {
-    Url::parse(url).is_ok_and(|url| release_source(&url).is_some())
+    Url::parse(url).is_ok_and(|url| is_release_host(&url))
 }
 
-fn release_source(url: &Url) -> Option<Source> {
-    if url.scheme() != "https"
-        || url.port().is_some()
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return None;
-    }
-    match url.host_str()? {
-        "api.github.com"
-        | "github.com"
-        | "objects.githubusercontent.com"
-        | "release-assets.githubusercontent.com"
-        | "uploads.github.com" => Some(Source::GitHub),
-        _ => None,
-    }
+fn is_release_host(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(
+            url.host_str(),
+            Some(
+                "api.github.com"
+                    | "github.com"
+                    | "objects.githubusercontent.com"
+                    | "release-assets.githubusercontent.com"
+                    | "uploads.github.com"
+            )
+        )
 }
 
 fn allowed_response_url(url: &Url) -> bool {
-    release_source(url).is_some()
+    is_release_host(url)
 }
 
 fn allowed_redirect(previous: &[Url], next: &Url) -> bool {
     // The first entry is the original request. Keep reqwest's ten-hop limit.
-    if previous.len() > 10 {
-        return false;
-    }
-    if let Some(source) = release_source(next) {
-        return previous.last().and_then(release_source) == Some(source);
-    }
-    false
+    previous.len() <= 10 && is_release_host(next)
 }
 
 fn http_client(timeout: Duration) -> Result<Client> {
@@ -326,13 +296,8 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// The latest release from GitHub (`paintdev/vodka`).
 pub fn check() -> Result<UpdateInfo> {
-    check_source(Source::GitHub).map_err(|github| anyhow!("Could not check for updates. GitHub: {github:#}"))
-}
-
-fn check_source(source: Source) -> Result<UpdateInfo> {
-    history::release(source, None)
+    history::release(None)
 }
 
 fn emit_progress(app: &AppHandle, stage: &str, message: impl Into<String>, bytes: u64, total: Option<u64>) {
@@ -368,7 +333,7 @@ fn retry_interrupted_get_with<T, E: std::error::Error + 'static>(
         if let Some(io) = cause.downcast_ref::<std::io::Error>()
             && matches!(io.kind(), BrokenPipe | ConnectionAborted | ConnectionReset)
         {
-            // Back off once, then leave any further failure to the source fallback.
+            // Back off once, then surface any further failure.
             wait(Duration::from_millis(250));
             return send();
         }
@@ -384,6 +349,15 @@ fn download_verified_zip(
     client: &Client,
     info: &UpdateInfo,
     dir: &Path,
+) -> Result<NamedTempFile> {
+    download_verified(client, info, dir, &|stage, message, bytes, total| emit_progress(app, stage, message, bytes, total))
+}
+
+fn download_verified(
+    client: &Client,
+    info: &UpdateInfo,
+    dir: &Path,
+    tell: &dyn Fn(&str, String, u64, Option<u64>),
 ) -> Result<NamedTempFile> {
     let asset_url = info
         .asset_url
@@ -403,8 +377,7 @@ fn download_verified_zip(
         "Refusing checksums from an unknown host"
     );
 
-    emit_progress(
-        app,
+    tell(
         "checking",
         format!("Fetching checksums for v{}…", info.latest_version),
         0,
@@ -421,10 +394,9 @@ fn download_verified_zip(
     let expected_hash = parse_checksum(&sums_text, ASSET_NAME)
         .with_context(|| format!("SHA256SUMS.txt did not contain a SHA-256 entry for {ASSET_NAME}"))?;
 
-    emit_progress(
-        app,
+    tell(
         "downloading",
-        format!("Downloading VODKA v{}…", info.latest_version),
+        format!("Downloading VODKA REVIVED v{}…", info.latest_version),
         0,
         info.asset_size,
     );
@@ -435,7 +407,10 @@ fn download_verified_zip(
         "Update download returned HTTP {}",
         response.status()
     );
-    ensure!(allowed_response_url(response.url()), "Unexpected download host");
+    ensure!(
+        allowed_response_url(response.url()),
+        "Unexpected download host"
+    );
     let total = response.content_length().or(info.asset_size);
     if let Some(len) = total {
         ensure!(len <= MAX_RELEASE_ZIP, "Update archive exceeds size limit");
@@ -464,10 +439,9 @@ fn download_verified_zip(
         temp.write_all(&buffer[..n])
             .context("Writing update archive")?;
         if last_emit.elapsed() >= Duration::from_millis(100) {
-            emit_progress(
-                app,
+            tell(
                 "downloading",
-                format!("Downloading VODKA v{}…", info.latest_version),
+                format!("Downloading VODKA REVIVED v{}…", info.latest_version),
                 downloaded,
                 total,
             );
@@ -480,10 +454,9 @@ fn download_verified_zip(
     temp.flush().context("Flushing update archive")?;
     temp.as_file_mut().seek(SeekFrom::Start(0))?;
 
-    emit_progress(
-        app,
+    tell(
         "verifying",
-        "Verifying SHA-256 checksum…",
+        "Verifying SHA-256 checksum…".to_owned(),
         downloaded,
         total,
     );
@@ -531,6 +504,13 @@ fn update_shader_name(name: &str) -> bool {
         )
 }
 
+/// The native renderer's folder in a release (`scripts/build-release.ps1`): its
+/// programs and what has to be said of them.
+const NATIVE_FILES: [&str; 9] = [
+    "vodka-native.exe", "hustler.exe", "hustler_game.dll", "shadermaker.exe", "packtool.exe",
+    "README.md", "NOTICE.md", "CREDITS.md", "THIRD-PARTY-LICENSES.txt",
+];
+
 /// Relative path allowed to be extracted from a VODKA release archive.
 /// Never touches `data/`, `cache/`, runtime DLL folders, `launcher-config.json`, or game files.
 fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
@@ -565,9 +545,10 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
         ("scripts", Some(file)) if file.as_os_str() == "get-runtimes.ps1" && iter.next().is_none() => Some(clean),
         ("licenses", Some(file)) if iter.next().is_none() && matches!(
             file.as_os_str().to_str()?,
-            "Archivo-OFL.txt" | "D3D12MA-LICENSE.txt" | "D3D12MA-NOTICES.txt"
+            "Outfit-OFL.txt" | "Archivo-OFL.txt" | "D3D12MA-LICENSE.txt" | "D3D12MA-NOTICES.txt"
                 | "NIS-LICENSE.txt" | "VI-Ultrawide-CREDITS.txt"
         ) => Some(clean),
+        ("native", Some(file)) if iter.next().is_none() && NATIVE_FILES.contains(&file.as_os_str().to_str()?) => Some(clean),
         ("shader-replace", Some(file)) => {
             let name = file.as_os_str().to_str()?;
             if name == "nvidia-od" {
@@ -592,7 +573,7 @@ fn shader_inventory(file: File) -> Result<BTreeSet<PathBuf>> {
     let mut names = BTreeSet::new();
     for i in 0..archive.len() {
         let member = archive.by_index_raw(i)?;
-        let name = member.name().replace('\\', "/");
+        let name = member.name()?.replace('\\', "/");
         let name = name.trim_start_matches("./");
         if member.is_dir() || !name.starts_with("shader-replace/") {
             continue;
@@ -729,7 +710,7 @@ impl CloseGate {
 
     fn begin_install(&self) -> Result<std::sync::MutexGuard<'_, bool>> {
         let closing = self.0.try_lock().map_err(|_| anyhow!("Another update is in progress"))?;
-        ensure!(!*closing, "VODKA REVIVED is closing");
+        ensure!(!*closing, "VODKA is closing");
         Ok(closing)
     }
 }
@@ -768,14 +749,14 @@ impl UpdateTarget<'_> {
                     self.selected.file_name().is_some_and(|name| {
                         name.eq_ignore_ascii_case("vodka.exe") || name.eq_ignore_ascii_case("larp.exe")
                     }),
-                    "Select the VODKA REVIVED executable (vodka.exe)"
+                    "Select the VODKA executable (vodka.exe)"
                 );
                 crate::config::validate_path("larpExe", self.selected)?;
                 self.selected
             };
             exe.parent()
                 .filter(|dir| dir.is_absolute() && dir.is_dir())
-                .context("Could not determine VODKA REVIVED install directory")?
+                .context("Could not determine VODKA install directory")?
                 .to_owned()
         };
         Ok(dir.canonicalize()?)
@@ -791,7 +772,7 @@ impl UpdateTarget<'_> {
         // A junction may now resolve to a different, equally valid install.
         ensure!(
             self.root()? == original_root,
-            "Could not determine VODKA REVIVED install directory"
+            "Could not determine VODKA install directory"
         );
         // A different user's portable launcher can share either directory.
         // Hold both locks through replacement, restart and any rollback.
@@ -806,15 +787,7 @@ impl UpdateTarget<'_> {
     }
 }
 
-fn download_with_fallback<T>(
-    info: UpdateInfo,
-    mut download: impl FnMut(&UpdateInfo) -> Result<T>,
-) -> Result<(UpdateInfo, T)> {
-    let package = download(&info)?;
-    Ok((info, package))
-}
-
-/// Resolve the selected tag again. Only the official release hosts determine what to install.
+/// Resolve the selected tag again from GitHub before installing.
 pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, version: Option<&str>) -> Result<UpdateInfo> {
     let info = match version {
         Some(tag) => history::rollback(tag)?,
@@ -834,13 +807,19 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
     let install_dir = target.root()?;
 
     let client = http_client(Duration::from_secs(300))?;
-    let download = |info: &UpdateInfo| -> Result<(install::Package, BTreeSet<PathBuf>)> {
-        let temp = download_verified_zip(app, &client, info, &install_dir)?;
-        let shaders = shader_inventory(temp.reopen()?)?;
-        let archive = temp.reopen().context("Reopening downloaded update archive")?;
-        Ok((install::unpack(archive, version)?, shaders))
-    };
-    let (info, (package, shaders)) = download_with_fallback(info, download)?;
+    let temp = download_verified_zip(app, &client, &info, &install_dir)?;
+    let shaders = shader_inventory(temp.reopen()?)?;
+    let archive = temp.reopen().context("Reopening downloaded update archive")?;
+    let package = install::unpack(archive, version)?;
+    // VODKA-RELEASE:<ver>; was added in 1.3.0. Rollbacks to older paired
+    // releases (v0.4.15..v0.9.0) are verified via VS_FIXEDFILEINFO in verify_pair.
+    if version.is_none() || !is_newer(&info.latest_version, "1.3.0") {
+        history::verify_release(
+            &info.latest_version,
+            package.launcher().context("Release is missing vodka-launcher.exe")?,
+        )?;
+    }
+    drop(temp);
 
     let transaction = begin_file_transaction()?;
     emit_progress(
@@ -856,7 +835,7 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
         emit_progress(
             app,
             "restarting",
-            format!("Installed v{} - restarting VODKA REVIVED...", info.latest_version),
+            format!("Installed v{} - restarting VODKA...", info.latest_version),
             0,
             None,
         );
@@ -867,8 +846,63 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
     Ok(info)
 }
 
+/// Fetches the native renderer of this very version. Launchers up to 1.1.1 did
+/// not know its folder and left it out of the update.
+#[cfg(windows)]
+pub(crate) fn fetch_native(root: &Path, tell: &dyn Fn(u64, Option<u64>)) -> Result<()> {
+    let info = history::release(Some(&history::tag_of(CURRENT_VERSION)))?;
+    let client = http_client(Duration::from_secs(300))?;
+    let temp = download_verified(&client, &info, root, &|_, _, bytes, total| tell(bytes, total))?;
+    let files = native_files(temp.reopen().context("Reopening the downloaded release")?)?;
+    let staging = tempfile::tempdir_in(root)?;
+    for (name, bytes) in &files {
+        std::fs::write(staging.path().join(name), bytes).with_context(|| format!("Writing {name}"))?;
+    }
+    let folder = root.join("native");
+    let _transaction = begin_file_transaction()?;
+    std::fs::create_dir_all(&folder).with_context(|| format!("Creating {}", folder.display()))?;
+    for (name, _) in &files {
+        std::fs::rename(staging.path().join(name), folder.join(name)).with_context(|| format!("Writing native/{name}"))?;
+    }
+    Ok(())
+}
+
+/// The native renderer's files out of a release, all of them or an error.
+#[cfg(windows)]
+fn native_files(archive: File) -> Result<Vec<(&'static str, Vec<u8>)>> {
+    let mut archive = ZipArchive::new(archive).context("Opening the downloaded release")?;
+    NATIVE_FILES
+        .into_iter()
+        .map(|name| {
+            let member = archive.by_name(&format!("native/{name}")).with_context(|| format!("The release has no native/{name}"))?;
+            ensure!((1..=MAX_RELEASE_MEMBER).contains(&member.size()), "native/{name} has an unexpected size");
+            let (size, mut bytes) = (member.size(), Vec::with_capacity(member.size() as usize));
+            member.take(size + 1).read_to_end(&mut bytes).with_context(|| format!("Extracting native/{name}"))?;
+            ensure!(bytes.len() as u64 == size, "native/{name} has an unexpected size");
+            Ok((name, bytes))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_github_can_supply_release_metadata_and_assets() {
+        assert!(allowed_update_url(RELEASE_API));
+        assert!(allowed_update_url(RELEASE_PAGE));
+        assert!(allowed_update_url("https://objects.githubusercontent.com/file"));
+        assert!(allowed_update_url("https://release-assets.githubusercontent.com/file"));
+        for origin in [
+            "https://git.vodka.build", "https://download.vodka.build",
+            "https://git.gtahub.st", "https://lucia.st/git/ClemEsBot1/vodka-continued/",
+            "https://github.com:8443", "https://user@github.com", "http://github.com",
+            "https://evil.example/github.com",
+        ] {
+            assert!(!allowed_update_url(origin), "{origin}");
+            assert!(!allowed_redirect(&[url(RELEASE_API)], &url(origin)), "{origin}");
+        }
+        assert!(allowed_redirect(&[url(RELEASE_PAGE)], &url("https://objects.githubusercontent.com/asset")));
+    }
 
     #[test]
     fn retry_only_broken_download_connections_once() {
@@ -1010,7 +1044,7 @@ mod tests {
 
     #[test]
     fn release_allowlist_accepts_only_named_licenses_in_the_licenses_folder() {
-        for name in ["Archivo-OFL.txt", "NIS-LICENSE.txt"] {
+        for name in ["Outfit-OFL.txt", "NIS-LICENSE.txt"] {
             assert!(allowed_release_entry(&format!("licenses/{name}")).is_some());
             assert!(allowed_release_entry(&format!("licenses/{name}.bak")).is_none());
             assert!(allowed_release_entry(&format!("licenses/extra/{name}")).is_none());
@@ -1325,7 +1359,7 @@ mod tests {
             writer.write_all(b"complete").unwrap();
         }
         let mut zip = ZipArchive::new(writer.finish().unwrap()).unwrap();
-        let offset = zip.by_index(2).unwrap().data_start();
+        let offset = zip.by_index(2).unwrap().data_start().unwrap();
         let mut file = zip.into_inner();
         file.seek(SeekFrom::Start(offset)).unwrap();
         file.write_all(b"partial").unwrap();
@@ -1528,6 +1562,35 @@ mod tests {
         assert!(root.join(format!("{stem}.dxil")).is_file());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn the_native_folder_updates_and_comes_whole_or_not_at_all() {
+        let archive = |names: &[&str]| {
+            let mut zip = zip::ZipWriter::new(tempfile::tempfile().unwrap());
+            for name in names {
+                zip.start_file(format!("native/{name}"), zip::write::SimpleFileOptions::default()).unwrap();
+                zip.write_all(name.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap()
+        };
+        let found = native_files(archive(&NATIVE_FILES)).unwrap();
+        assert_eq!(found.len(), NATIVE_FILES.len());
+        assert!(found.iter().all(|(name, bytes)| name.as_bytes() == bytes));
+        let missing = native_files(archive(&NATIVE_FILES[1..])).unwrap_err();
+        assert!(missing.to_string().contains("vodka-native.exe"));
+        for name in NATIVE_FILES {
+            assert_eq!(allowed_release_entry(&format!("native/{name}")), Some(Path::new("native").join(name)));
+        }
+        for other in ["native/larp.exe", "native/data/x", "native/hustler.exe/x", "native/../hustler.exe", "native", "native/render.pack"] {
+            assert_eq!(allowed_release_entry(other), None, "{other}");
+        }
+        // What the release build packs is what is unpacked.
+        let script = include_str!("../../../scripts/build-release.ps1");
+        for name in NATIVE_FILES {
+            assert!(script.contains(&format!("'{name}'")) || script.contains(&format!("'native/{name}'")), "{name}");
+        }
+    }
+
     #[test]
     fn archive_extraction_updates_release_files_and_preserves_user_data() {
         let dir = tempfile::tempdir().unwrap();
@@ -1583,46 +1646,55 @@ mod tests {
         assert!(!dir.path().parent().unwrap().join("escape.txt").exists());
     }
 
-    #[test]
-    fn allowed_github_hosts_rejects_untrusted_urls() {
-        assert!(allowed_update_url(
-            "https://github.com/paintdev/vodka/releases/download/v0.8.2/vodka-win64.zip"
-        ));
-        assert!(allowed_update_url(
-            "https://objects.githubusercontent.com/abc/vodka-win64.zip"
-        ));
-        assert!(!allowed_update_url("http://github.com/paintdev/vodka"));
-        assert!(!allowed_update_url(
-            "https://git.gtahub.st/attachments/0b5a598c-ceb8-453a-b96b-795148bcf850"
-        ));
-        assert!(!allowed_update_url("https://git.gtahub.st.evil.example/x.zip"));
-        assert!(!allowed_update_url("https://evil.example.com/vodka-win64.zip"));
-    }
-
     fn url(value: &str) -> Url {
         Url::parse(value).unwrap()
     }
 
     #[test]
-    fn github_redirects_check_each_hop_and_stop_at_ten() {
-        let github =
-            url("https://github.com/paintdev/vodka/releases/download/v0.8.2/vodka-win64.zip");
-        let cdn = url("https://release-assets.githubusercontent.com/asset?sig=test");
-        assert!(allowed_redirect(std::slice::from_ref(&github), &cdn));
-        assert!(allowed_redirect(&vec![github.clone(); 10], &cdn));
-        assert!(!allowed_redirect(&vec![github.clone(); 11], &cdn));
-        let previous = [github, cdn];
+    fn github_redirects_allow_github_asset_hosts_only() {
+        let original = url(&format!("{RELEASE_PAGE}/download/v1.3.0/{ASSET_NAME}"));
+        assert!(allowed_update_url(original.as_str()));
         for target in [
-            "http://objects.githubusercontent.com/asset",
-            "https://objects.githubusercontent.com.evil.example/asset",
-            "https://user:pass@github.com/asset",
-            "https://evil.example/asset",
+            "https://objects.githubusercontent.com/github-production-release-asset/1",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1",
         ] {
-            assert!(!allowed_redirect(&previous, &url(target)), "{target}");
+            let next = url(target);
+            assert!(allowed_redirect(&[original.clone()], &next), "{target}");
+            assert!(allowed_response_url(&next), "{target}");
         }
-        assert!(allowed_redirect(
-            &previous,
-            &url("https://objects.githubusercontent.com/asset")
-        ));
+        for bad in [
+            "http://objects.githubusercontent.com/file",
+            "https://objects.githubusercontent.com.evil.example/file",
+            "https://user:pass@github.com/file",
+            "https://github.com:8443/file",
+            "https://git.gtahub.st/ClemEsBot1/vodka-continued/releases/download/v1.3.0/SHA256SUMS.txt",
+            "https://lucia.st/git/ClemEsBot1/vodka-continued/v1.3.0/1/SHA256SUMS.txt",
+        ] {
+            let next = url(bad);
+            assert!(!allowed_redirect(&[original.clone()], &next), "{bad}");
+            assert!(!allowed_response_url(&next), "{bad}");
+        }
+        let too_many = vec![original.clone(); 11];
+        assert!(!allowed_redirect(&too_many, &url("https://objects.githubusercontent.com/a")));
+    }
+
+    /// Network: `cargo test -- --ignored github_release_is_usable`.
+    #[test]
+    #[ignore]
+    fn github_release_is_usable() {
+        let info = check().expect("GitHub answers");
+        assert_eq!(info.source, "GitHub");
+        assert!(info.asset_url.as_deref().is_some_and(allowed_update_url));
+        assert!(info.checksums_url.as_deref().is_some_and(allowed_update_url));
+        println!("GitHub latest v{} {:?}", info.latest_version, info.asset_url);
+
+        let client = http_client(Duration::from_secs(20)).unwrap();
+        let sums = client.get(info.checksums_url.unwrap()).send().unwrap();
+        assert!(sums.status().is_success());
+        let text = history::response_text(sums, 64 * 1024).unwrap();
+        assert!(parse_checksum(&text, ASSET_NAME).is_some());
+        let zip = client.head(info.asset_url.unwrap()).send().unwrap();
+        assert!(zip.status().is_success());
+        assert!(allowed_response_url(zip.url()));
     }
 }

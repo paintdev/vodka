@@ -84,7 +84,10 @@ const _: () = {
     assert!(std::mem::size_of::<CreateUpscale>() == 0x30);
     assert!(std::mem::offset_of!(DispatchUpscale, jitter) == 0x168);
     assert!(std::mem::offset_of!(DispatchUpscale, sharpness) == 0x18C);
+    assert!(std::mem::offset_of!(DispatchUpscale, frame_ms) == 0x190);
+    assert!(std::mem::offset_of!(DispatchUpscale, pre_exposure) == 0x194);
     assert!(std::mem::offset_of!(DispatchUpscale, reset) == 0x198);
+    assert!(std::mem::offset_of!(DispatchUpscale, meters) == 0x1A8);
     assert!(std::mem::size_of::<DispatchUpscale>() == 0x1B0);
 };
 
@@ -115,6 +118,12 @@ pub fn prepare() -> Result<String, String> {
             Ok(line)
         })
         .clone()
+}
+
+/// Guards FSR 3.1/4 against zero, negative, or non-finite pre-exposure values
+/// from the title (ported from `Andbal23/RadeonVI`, GPL-3.0-or-later).
+fn sanitize_pre_exposure(raw: f32) -> f32 {
+    if raw.is_finite() && raw > 0.0 { raw } else { 1.0 }
 }
 
 /// FSR can answer: [`prepare`] found the runtime and an upscaler.
@@ -184,6 +193,30 @@ impl Drop for Runtime {
 /// The FSR side of a context the title made: the runtime's, if it made one.
 pub(crate) struct Context {
     runtime: Option<Arc<Runtime>>,
+    /// A reset the title asked that no dispatch has recorded yet ([`Context::reset_for`]).
+    pending_reset: AtomicBool,
+}
+
+impl Context {
+    fn new(runtime: Option<Arc<Runtime>>) -> Context {
+        Context { runtime, pending_reset: AtomicBool::new(false) }
+    }
+
+    /// The reset a dispatch records: the title's, or one it asked before
+    /// that no dispatch has recorded yet. A dispatch that records nothing or
+    /// fails keeps it for the next, which would otherwise blend the history
+    /// from before the cut.
+    fn reset_for(&self, asked: bool) -> bool {
+        if asked {
+            self.pending_reset.store(true, Relaxed);
+        }
+        self.pending_reset.load(Relaxed)
+    }
+
+    /// A dispatch was recorded: the reset it carried is done.
+    fn recorded(&self) {
+        self.pending_reset.store(false, Relaxed);
+    }
 }
 
 /// Since the start: contexts made and destroyed, and refused.
@@ -252,8 +285,7 @@ pub fn ask_version(major: Option<u32>) {
     );
 }
 
-fn env_major() -> Option<u32> {
-    let raw = std::env::var("LARP_FSR_VERSION").ok()?;
+fn parse_env_major(raw: &str) -> Option<u32> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "4" | "fsr4" | "4.0" => Some(4),
         "3" | "3.1" | "fsr3" | "fsr3.1" => Some(3),
@@ -261,17 +293,26 @@ fn env_major() -> Option<u32> {
     }
 }
 
+fn env_major() -> Option<u32> {
+    let raw = std::env::var("LARP_FSR_VERSION").ok()?;
+    parse_env_major(&raw)
+}
+
 /// The default FSR version on this host: FSR 4 on an RX 9000 card (RDNA 4),
 /// FSR 3.1 on an older AMD card (the runtime offers FSR 4 there too, but it
 /// is built for RDNA 4); `None` (the newest the runtime offers) on other GPUs.
-fn default_major() -> Option<u32> {
-    if crate::vendor::is_rdna4() {
+fn default_major_for(is_rdna4: bool, is_amd: bool) -> Option<u32> {
+    if is_rdna4 {
         Some(4)
-    } else if crate::vendor::is_amd() {
+    } else if is_amd {
         Some(3)
     } else {
         None
     }
+}
+
+fn default_major() -> Option<u32> {
+    default_major_for(crate::vendor::is_rdna4(), crate::vendor::is_amd())
 }
 
 /// The version asked for (`ask_version` / `LARP_FSR_VERSION`), or this host's
@@ -357,7 +398,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
             "FSR: the title's upscaler context was not made: {why}; its dispatches record nothing and the output keeps \
              what it had"
         );
-        (Context { runtime: None }, if result == ffx::OK { ffx::ERROR } else { result })
+        (Context::new(None), if result == ffx::OK { ffx::ERROR } else { result })
     };
     let Some(api) = ffx::api() else { return refused("no FidelityFX runtime", ffx::ERROR) };
     if ffx::device_removed() {
@@ -412,7 +453,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     );
     *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = running;
     let upscaler = Upscaler { handle: context, gap: false };
-    (Context { runtime: Some(Arc::new(Runtime { context: Mutex::new(upscaler) })) }, ffx::OK)
+    (Context::new(Some(Arc::new(Runtime { context: Mutex::new(upscaler) }))), ffx::OK)
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -459,6 +500,7 @@ fn with_dispatch_resources<T, R>(
     resolve: impl FnMut(usize) -> Option<T>,
     tracked: impl Fn(usize) -> bool,
     mut transition: impl FnMut(usize, u32, u32),
+    flush: impl FnOnce(),
     record: impl FnOnce([Option<T>; 7], [u32; 7]) -> R,
 ) -> R {
     let host: [_; 7] = std::array::from_fn(resolve);
@@ -470,6 +512,9 @@ fn with_dispatch_resources<T, R>(
             stated[i] = need;
         }
     }
+    // `transition` may only queue its barrier on the list. The runtime records
+    // on the native list and cannot see a queued one.
+    flush();
     let result = record(host, stated);
     // Restore exactly the layouts we changed, even for a skipped or failed dispatch.
     for i in (0..7).rev() {
@@ -498,6 +543,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let _zone = larp_tracy::zone!("upscaler: FSR dispatch");
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
+    let requested_reset = ctx.reset_for(title.reset != 0);
     let mut code = ffx::ERROR;
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
@@ -524,6 +570,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             },
             |i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some(),
             |i, from, to| crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to),
+            || list.flush_pending_barriers(),
             |host, stated| {
                 let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
                 if missing.is_empty() {
@@ -550,12 +597,20 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     }
                     d.sharpen = u8::from(sharpness > 0.0);
                     d.sharpness = sharpness;
+                    d.pre_exposure = sanitize_pre_exposure(d.pre_exposure);
                     let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
-                    let result = context.record(title.reset != 0, |handle, reset| {
+                    // A mark of its own, as DLSS and XeSS take: else the runtime's
+                    // passes are summed under the title's draw or dispatch ahead of
+                    // it (`LARP_CARD_TIMES`, the profiler's zones).
+                    crate::cardzones::own(list, "layer: upscaler (FSR)");
+                    let result = context.record(requested_reset, |handle, reset| {
                         d.reset = u8::from(reset);
                         // SAFETY: the runtime's context, an open host list and live host resources.
                         unsafe { (api.dispatch)(handle, &d.header) }
                     });
+                    if result.0 == ffx::OK {
+                        ctx.recorded();
+                    }
                     drop(context);
                     // Write the real UAV before with_dispatch_resources restores its layout.
                     if result.0 == ffx::OK && let Some((src, strength, mode)) = external {
@@ -607,6 +662,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 reset,
                 planes: title.planes,
                 fov: title.fov,
+                frame_ms: title.frame_ms,
+                meters: title.meters,
                 depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
                 vectors_jittered: ctx_flags & MV_JITTERED != 0,
                 vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
@@ -662,6 +719,7 @@ mod dispatch_tests {
     #[test]
     fn both_mask_alias_copies_precede_transitions_and_failure_restores_in_reverse() {
         let events = RefCell::new(Vec::new());
+        let flushed = std::cell::Cell::new(0);
         let result = with_dispatch_resources(
             [UAV, READ, READ, READ, UAV, UAV, READ],
             |i| {
@@ -673,10 +731,13 @@ mod dispatch_tests {
             },
             |_| true,
             |i, from, to| events.borrow_mut().push((i, from, to)),
+            || flushed.set(events.borrow().len()),
             |host, stated| {
                 assert_eq!(host, std::array::from_fn(Some));
                 assert_eq!(stated, [READ, READ, READ, READ, READ, READ, UAV]);
                 assert_eq!(events.borrow().len(), 4);
+                // Every transition is on the native list before the runtime records.
+                assert_eq!(flushed.get(), 4);
                 ffx::ERROR
             },
         );
@@ -688,6 +749,17 @@ mod dispatch_tests {
         ]);
     }
 
+    // The runtime's passes need a card-times mark of their own, open before
+    // `ffxDispatch` records them.
+    #[test]
+    fn the_upscale_is_marked_right_before_the_runtime_records_it() {
+        let source = include_str!("fsr.rs").split("mod dispatch_tests").next().unwrap();
+        let mark = source.find("cardzones::own(list, \"layer: upscaler (FSR)\")").expect("no mark");
+        let dispatch = source.find("(api.dispatch)(handle").expect("no dispatch");
+        assert!(mark < dispatch);
+        assert!(source[..mark].contains("list.flush_pending_barriers()"));
+    }
+
     #[test]
     fn unresolved_optional_inputs_and_untracked_resources_are_never_moved() {
         let mut moved = Vec::new();
@@ -696,6 +768,7 @@ mod dispatch_tests {
             |i| (!matches!(i, 3 | 5)).then_some(i),
             |i| i != 4,
             |i, _, _| moved.push(i),
+            || {},
             |host, stated| {
                 assert_eq!(&host[3..6], &[None, Some(4), None]);
                 assert_eq!(&stated[3..6], &[UAV; 3]);
@@ -707,14 +780,49 @@ mod dispatch_tests {
     }
 
     #[test]
-    fn pick_version_selects_newest_matching_major() {
+    fn a_reset_waits_for_a_dispatch_that_records_it() {
+        let ctx = Context::new(None);
+        assert!(!ctx.reset_for(false));
+        // Asked, then a dispatch that records nothing or fails.
+        assert!(ctx.reset_for(true));
+        assert!(ctx.reset_for(false));
+        ctx.recorded();
+        assert!(!ctx.reset_for(false));
+        // Asked again after a recorded one: one reset, not a backlog.
+        assert!(ctx.reset_for(true));
+        ctx.recorded();
+        assert!(!ctx.reset_for(false));
+    }
+
+    #[test]
+    fn pre_exposure_sanitizes_non_positive_and_non_finite() {
+        assert_eq!(sanitize_pre_exposure(1.5), 1.5);
+        assert_eq!(sanitize_pre_exposure(0.0), 1.0);
+        assert_eq!(sanitize_pre_exposure(-2.0), 1.0);
+        assert_eq!(sanitize_pre_exposure(f32::NAN), 1.0);
+        assert_eq!(sanitize_pre_exposure(f32::INFINITY), 1.0);
+        assert_eq!(sanitize_pre_exposure(f32::NEG_INFINITY), 1.0);
+    }
+
+    #[test]
+    fn pick_version_selects_newest_matching_major_and_host_defaults() {
         let offered = vec![
             (1, "3.1.4".to_owned()),
             (2, "3.1.10".to_owned()),
             (3, "3.1.6".to_owned()),
             (4, "4.0.2".to_owned()),
+            (5, "4.0.10".to_owned()),
         ];
-        assert_eq!(super::pick_version(&offered, 3), Some((2, "3.1.10".to_owned())));
-        assert_eq!(super::pick_version(&offered, 4), Some((4, "4.0.2".to_owned())));
+        assert_eq!(pick_version(&offered, 3), Some((2, "3.1.10".to_owned())));
+        assert_eq!(pick_version(&offered, 4), Some((5, "4.0.10".to_owned())));
+        assert_eq!(default_major_for(true, true), Some(4));
+        assert_eq!(default_major_for(false, true), Some(3));
+        assert_eq!(default_major_for(false, false), None);
+        assert_eq!(parse_env_major(" 4 "), Some(4));
+        assert_eq!(parse_env_major("FSR4"), Some(4));
+        assert_eq!(parse_env_major("4.0"), Some(4));
+        assert_eq!(parse_env_major("3.1"), Some(3));
+        assert_eq!(parse_env_major("fsr3.1"), Some(3));
+        assert_eq!(parse_env_major("auto"), None);
     }
 }

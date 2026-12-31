@@ -7,7 +7,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 package="$scratch/Vodka & Games"
 game="$scratch/Title %1/game/game_scarlett_master.exe"
 mkdir -p "$package"/{linux,shader-replace} "$(dirname -- "$game")" "$scratch/bin" "$scratch/Proton"
-cp "$scripts"/{common,run,setup,build}.sh "$package/linux/"
+cp "$scripts"/{common,run,setup,build,fetch-ffx}.sh "$package/linux/"
 touch "$package/vodka.exe" "$game" "$scratch/Proton/proton"
 chmod +x "$scratch/Proton/proton"
 printf shader > "$package/shader-replace/0123456789abcdef.pixel.dxil"
@@ -65,6 +65,9 @@ reject() {
     grep -Fq -- "$expected" "$scratch/error" || { cat "$scratch/error" >&2; exit 1; }
 }
 
+mv "$package/vodka.exe" "$scratch/core"
+reject '/vodka.exe. Extract the complete portable ZIP' bash "$run" --print-env --config
+mv "$scratch/core" "$package/vodka.exe"
 reject 'selected runtime changed' env VODKA_EXPECTED_CORE="$scratch/other.exe" bash "$setup" --install-compiler
 reject 'Missing Microsoft shader compiler' env VODKA_EXPECTED_CORE="$package/vodka.exe" bash "$setup" --check
 [[ ! -e $RECORD.curl ]]
@@ -107,28 +110,32 @@ reject 'Install GE-Proton' env -u PROTONPATH bash "$run" --print-env --config
 install_fake_proton "$flatpak/steamapps/common/Proton - Experimental"
 expect_proton "$flatpak/steamapps/common/Proton - Experimental" warn
 install_fake_proton "$steam/compatibilitytools.d/GE-Proton-custom"
-expect_proton "$steam/compatibilitytools.d/GE-Proton-custom" warn
+expect_proton "$flatpak/steamapps/common/Proton - Experimental" warn
+install_fake_proton "$steam/compatibilitytools.d/GE-Proton11-7-x86_64"
+expect_proton "$flatpak/steamapps/common/Proton - Experimental" warn
 install_fake_proton "$steam/compatibilitytools.d/GE-Proton11-9"
 install_fake_proton "$system/GE-Proton11-15"
+expect_proton "$flatpak/steamapps/common/Proton - Experimental" warn
+chmod -x "$flatpak/steamapps/common/Proton - Experimental/proton"
 expect_proton "$system/GE-Proton11-15" warn
-install_fake_proton "$system/GE-Proton11-16"
-expect_proton "$system/GE-Proton11-16"
+chmod +x "$flatpak/steamapps/common/Proton - Experimental/proton"
+install_fake_proton "$steam/compatibilitytools.d/GE-Proton11-16"
+expect_proton "$steam/compatibilitytools.d/GE-Proton11-16"
+# Only a trailing numeric patch breaks a tie. Scan .2 before .10.
+install_fake_proton "$flatpak/compatibilitytools.d/GE-Proton11-16.2"
+expect_proton "$flatpak/compatibilitytools.d/GE-Proton11-16.2"
+install_fake_proton "$system/GE-Proton11-16.10"
+install_fake_proton "$system/GE-Proton11-16.11-rc"
+install_fake_proton "$system/GE-Proton11-16.12-backup"
+expect_proton "$system/GE-Proton11-16.10"
 install_fake_proton "$HOME/.steam/root/compatibilitytools.d/GE-Proton11-17"
 install_fake_proton "$steam/compatibilitytools.d/GE-Proton12-1"
 chmod -x "$steam/compatibilitytools.d/GE-Proton12-1/proton"
 expect_proton "$HOME/.steam/root/compatibilitytools.d/GE-Proton11-17"
-install_fake_proton "$HOME/.steam/root/compatibilitytools.d/GE-Proton11-17-1"
-expect_proton "$HOME/.steam/root/compatibilitytools.d/GE-Proton11-17-1"
-install_fake_proton "$HOME/.steam/root/compatibilitytools.d/GE-Proton11-17.2"
-expect_proton "$HOME/.steam/root/compatibilitytools.d/GE-Proton11-17.2"
-install_fake_proton "$HOME/.steam/root/compatibilitytools.d/GE-Proton11-17-10"
-expect_proton "$HOME/.steam/root/compatibilitytools.d/GE-Proton11-17-10"
 chmod +x "$steam/compatibilitytools.d/GE-Proton12-1/proton"
 expect_proton "$steam/compatibilitytools.d/GE-Proton12-1"
 install_fake_proton "$flatpak/compatibilitytools.d/GE-Proton12-2"
 expect_proton "$flatpak/compatibilitytools.d/GE-Proton12-2"
-install_fake_proton "$flatpak/compatibilitytools.d/GE-Proton12-2-1"
-expect_proton "$flatpak/compatibilitytools.d/GE-Proton12-2-1"
 PROTONPATH="$system/GE-Proton11-15" bash "$run" --print-env --config > "$scratch/discovered"
 grep -Fxq "PROTONPATH=$system/GE-Proton11-15" "$scratch/discovered"
 bash "$run" --print-env "$game" > "$scratch/env"
@@ -209,7 +216,7 @@ grep -Fxq "LARP_LOG_FILE=$(< "$RECORD.log-path")" "$scratch/preview"
 ln -s "$scratch/other" "$LARP_LINUX_CACHE/last-run.log"
 bash "$run" --config 2> "$scratch/notice"
 grep -Fxq '' "$RECORD.log-path"
-grep -Fq 'Skipping non-regular VODKA REVIVED log' "$scratch/notice"
+grep -Fq 'Skipping non-regular VODKA log' "$scratch/notice"
 unlink "$LARP_LINUX_CACHE/last-run.log"
 printf keep > "$LARP_LINUX_CACHE/last-run.log"
 LARP_LOG_FILE='' bash "$run" --config 2> "$scratch/notice"
@@ -233,7 +240,7 @@ env -u LARP_FSR_PATH bash "$run" "$game"
 grep -Fxq "Z:${package//\//\\}\\fsr" "$RECORD.paths"
 env -u LARP_FSR_PATH bash "$run" --prepare balanced "$game"
 grep -Fxq "Z:${package//\//\\}\\fsr" "$RECORD.paths"
-LARP_FSR_PATH= bash "$run" "$game"
+LARP_FSR_PATH='' bash "$run" "$game"
 [[ -z $(head -n 1 "$RECORD.paths") ]]
 
 # Absolute Linux overrides pass through the same Z: mapping as the game.
@@ -327,13 +334,24 @@ cat > "$scratch/bin/cargo" <<'STUB'
 set -eu
 [[ $DXC == /* && $RUSTUP_TOOLCHAIN == 1.98.1 ]] || exit 1
 printf '%s\n' "$*" > "$RECORD.cargo"
+printf core > "$CARGO_TARGET_DIR/x86_64-pc-windows-msvc/release/vodka.exe"
 STUB
 chmod +x "$scratch/bin/"{rustup,cargo}
 unset RUSTUP_TOOLCHAIN DXC
 build=$package/linux/build.sh
+export LARP_FFX_DIR=$scratch/ffx
 reject 'Cannot run DXC' env DXC=/bin/false bash "$build" --check-deps
-bash "$build" --check-deps
+bash "$build" --check-deps | grep -Fq 'read from LARP_FFX_DIR'
 [[ ! -e $RECORD.cargo ]]
 bash "$build"
+grep -Fxq 'xwin build --locked --release --target x86_64-pc-windows-msvc -p larp' "$RECORD.cargo"
+[[ $(<"$bin/vodka.exe") == core ]]
+# Without the FidelityFX SDK files and unable to fetch them (this package has no
+# build.rs to read the list from), the build warns and goes on without the fixes.
+unset LARP_FFX_DIR
+rm "$RECORD.cargo"
+bash "$build" --check-deps | grep -Fq 'missing; the build fetches them'
+bash "$build" 2> "$scratch/build.err"
+grep -Fq 'built without the FSR 3.1 frame generation fixes' "$scratch/build.err"
 grep -Fxq 'xwin build --locked --release --target x86_64-pc-windows-msvc -p larp' "$RECORD.cargo"
 echo 'Linux launcher checks passed.'

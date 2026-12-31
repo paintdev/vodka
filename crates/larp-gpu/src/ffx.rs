@@ -77,14 +77,6 @@ pub(crate) fn texture_legacy_state(state: u32) -> Option<u32> {
     (readable || (state.is_power_of_two() && state & SINGLE != 0)).then(|| legacy_state(state))
 }
 
-/// `ffxOverrideVersion`: pins a specific FidelityFX provider version ID
-/// (ported from `VGLALALA/vodka-rdna`, GPL-3.0-or-later).
-#[repr(C)]
-pub struct OverrideVersion {
-    pub header: Header,
-    pub version_id: u64,
-}
-
 /// `FfxApiResourceDescription`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -255,6 +247,20 @@ pub struct ProviderVersion {
     pub name: *const u8,
 }
 
+/// `ffxOverrideVersion`: pins a specific FidelityFX provider version ID
+/// (ported from `VGLALALA/vodka-rdna` / `Andbal23/RadeonVI`, GPL-3.0-or-later).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct OverrideVersion {
+    pub header: Header,
+    pub version_id: u64,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<Header>() == 16);
+    assert!(std::mem::size_of::<OverrideVersion>() == 24);
+};
+
 pub type Context = *mut c_void;
 type Create = unsafe extern "C" fn(*mut Context, *mut Header, *const c_void) -> u32;
 type Destroy = unsafe extern "C" fn(*mut Context, *const c_void) -> u32;
@@ -370,40 +376,14 @@ pub fn prepare() -> Result<String, String> {
     ANSWER.get_or_init(load).clone()
 }
 
-const LOADER_DLL: &str = "amd_fidelityfx_loader_dx12.dll";
-
-/// Resolves the folder containing `amd_fidelityfx_loader_dx12.dll`:
-/// `LARP_FSR_PATH` if set and non-empty, else `<exe_dir>\fsr` or `<exe_dir>`
-/// (matching `xess.rs`, `xefg.rs`, and `streamline.rs`, issue #2409).
-fn resolve_fsr_dir_from(
-    env: Option<&str>,
-    exe_dir: Option<&std::path::Path>,
-) -> Result<std::path::PathBuf, String> {
-    if let Some(folder) = env.map(str::trim).filter(|p| !p.is_empty()) {
-        return Ok(std::path::PathBuf::from(folder));
-    }
-    if let Some(parent) = exe_dir {
-        for candidate in [parent.join("fsr"), parent.to_path_buf()] {
-            if candidate.join(LOADER_DLL).is_file() {
-                return Ok(candidate);
-            }
-        }
-    }
-    Err(format!(
-        "LARP_FSR_PATH unset (and {LOADER_DLL} not found beside exe or in fsr\\)"
-    ))
-}
-
 fn load() -> Result<String, String> {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     crate::host::host().ok_or("no host D3D12 device")?;
-    let exe = std::env::current_exe().ok();
-    let dir = resolve_fsr_dir_from(
-        std::env::var("LARP_FSR_PATH").ok().as_deref(),
-        exe.as_deref().and_then(std::path::Path::parent),
-    )?;
-    let folder = dir.to_string_lossy();
-    let path = format!(r"{}\{LOADER_DLL}", folder.trim_end_matches(['\\', '/']));
+    let folder = std::env::var("LARP_FSR_PATH")
+        .ok()
+        .filter(|p| !p.trim().is_empty())
+        .ok_or("LARP_FSR_PATH unset (the folder of amd_fidelityfx_loader_dx12.dll)")?;
+    let path = format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/']));
     let w = wide(&path);
     // SAFETY: a terminated path. The altered search finds the effect
     // libraries the loader loads from its own folder.
@@ -443,39 +423,15 @@ fn load() -> Result<String, String> {
 mod tests {
     use super::*;
 
-    fn scratch(tag: &str) -> std::path::PathBuf {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("vodka-ffx-{tag}-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     #[test]
-    fn fsr_search_falls_back_to_fsr_subdir_then_exe_dir() {
-        let exe_dir = scratch("search");
-        // Missing everywhere -> error mentioning LARP_FSR_PATH and fsr\.
-        let err = resolve_fsr_dir_from(None, Some(&exe_dir)).unwrap_err();
-        assert!(err.contains("LARP_FSR_PATH") && err.contains("fsr\\"), "{err}");
-
-        // Explicit LARP_FSR_PATH always wins when non-empty.
-        assert_eq!(
-            resolve_fsr_dir_from(Some(" C:\\custom\\fsr "), Some(&exe_dir)).unwrap(),
-            std::path::PathBuf::from("C:\\custom\\fsr")
-        );
-
-        // Loader beside exe is found when LARP_FSR_PATH is unset or blank.
-        std::fs::write(exe_dir.join(LOADER_DLL), b"").unwrap();
-        assert_eq!(resolve_fsr_dir_from(Some("   "), Some(&exe_dir)).unwrap(), exe_dir);
-
-        // `<exe_dir>\fsr` takes priority over `<exe_dir>`.
-        let sub = exe_dir.join("fsr");
-        std::fs::create_dir_all(&sub).unwrap();
-        std::fs::write(sub.join(LOADER_DLL), b"").unwrap();
-        assert_eq!(resolve_fsr_dir_from(None, Some(&exe_dir)).unwrap(), sub);
-
-        let _ = std::fs::remove_dir_all(&exe_dir);
+    fn override_version_desc_matches_ffx_api_layout() {
+        let desc = OverrideVersion {
+            header: Header::new(OVERRIDE_VERSION),
+            version_id: 0x1234_5678_9abc_def0,
+        };
+        assert_eq!(desc.header.kind, 5);
+        assert!(desc.header.next.is_null());
+        assert_eq!(desc.version_id, 0x1234_5678_9abc_def0);
+        assert_eq!(std::mem::size_of::<OverrideVersion>(), 24);
     }
 }

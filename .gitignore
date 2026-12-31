@@ -2,7 +2,6 @@
 /dist/
 /Run-Bench.ps1
 node_modules/
-.pnpm-store/
 /apps/launcher/src-tauri/target/
 /apps/launcher/dist/
 /launcher/src-tauri/target/
@@ -53,3 +52,6 @@ node_modules/
 /warm-manifest-v2-*.bin
 /blobs/
 /blobs-*/
+
+# Local Graphify output.
+/graphify-out/

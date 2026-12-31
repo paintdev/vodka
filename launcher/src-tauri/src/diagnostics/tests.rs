@@ -7,13 +7,14 @@ pub(super) fn hardware_fixture() -> hardware::Hardware {
         os: "Test OS".into(),
         driver: Some("UMD 32.0.15.7216".into()),
         driver_version: None,
-        memory_modules: vec![],
         additional_adapters: vec![],
+        memory_modules: vec![],
         gpu: Some("Test GPU".into()),
         vendor_id: None,
         vram_bytes: Some(8 << 30),
         display_width: None,
         display_height: None,
+        resizable_bar: None,
         logical_cores: 8,
     }
 }
@@ -55,47 +56,46 @@ fn startup_and_report_stamp_each_adapter_with_its_own_driver() {
 }
 
 #[test]
-fn diagnostics_include_memory_layout_label_and_modules() {
+fn memory_report_lists_layout_and_each_module() {
     let temp = tempfile::tempdir().unwrap();
     let mut hw = hardware_fixture();
-    assert!(startup_memory_lines(&hw).is_empty());
-
-    hw.memory_modules = vec![crate::memory::MemoryModule {
-        locator: "DIMM 0".into(),
-        bank: "P0 CHANNEL A".into(),
-        capacity_bytes: 16 << 30,
-        speed_mts: 3200,
-        memory_type: 0x1a,
-        form_factor: 0x09,
-        array_handle: 0,
-    }];
-    let startup = startup_memory_lines(&hw);
+    hw.memory_modules = vec![
+        crate::memory::MemoryModule {
+            locator: "DIMM 0".into(),
+            bank: "P0 CHANNEL A".into(),
+            capacity_bytes: 16 << 30,
+            speed_mts: 2667,
+            memory_type: 0x1a,
+            form_factor: 0x09,
+            ..Default::default()
+        },
+        crate::memory::MemoryModule {
+            locator: "DIMM 0".into(),
+            bank: "P0 CHANNEL B".into(),
+            capacity_bytes: 8 << 30,
+            speed_mts: 2667,
+            memory_type: 0x1a,
+            form_factor: 0x09,
+            ..Default::default()
+        },
+    ];
     assert_eq!(
-        startup,
+        startup_memory_lines(&hw),
         [
-            "Memory: 16 GB, 1 module, 1 socketed module detected, 3200 MT/s",
-            "RAM module: DIMM 0 | Bank: P0 CHANNEL A | 16384 MiB | 3200 MT/s | DDR4",
+            "Memory: 24 GB, 2 modules, 2 channels populated, 2667 MT/s",
+            "RAM module: DIMM 0 | Bank: P0 CHANNEL A | 16384 MiB | 2667 MT/s | DDR4",
+            "RAM module: DIMM 0 | Bank: P0 CHANNEL B | 8192 MiB | 2667 MT/s | DDR4",
         ]
     );
     let text = report(&Config::default(), temp.path(), &History::default(), 0, &hw);
-    assert!(text.contains("Memory: 16 GB, 1 module, 1 socketed module detected, 3200 MT/s"));
-    assert!(text.contains("RAM module: DIMM 0 | Bank: P0 CHANNEL A | 16384 MiB | 3200 MT/s | DDR4"));
-
-    hw.memory_modules.push(crate::memory::MemoryModule {
-        locator: "DIMM 1".into(),
-        bank: "P0 CHANNEL A".into(),
-        capacity_bytes: 16 << 30,
-        speed_mts: 3200,
-        memory_type: 0x1a,
-        form_factor: 0x09,
-        array_handle: 0,
-    });
-    let same_ch = report(&Config::default(), temp.path(), &History::default(), 0, &hw);
-    assert!(same_ch.contains("Memory: 32 GB, 2 modules, all modules on channel A, 3200 MT/s"));
-
-    hw.memory_modules[1].bank = "P0 CHANNEL B".into();
-    let dual = report(&Config::default(), temp.path(), &History::default(), 0, &hw);
-    assert!(dual.contains("Memory: 32 GB, 2 modules, 2 channels populated, 3200 MT/s"));
+    assert!(
+        text.contains(
+            "Memory: 24 GB, 2 modules, 2 channels populated, 2667 MT/s\n\
+             RAM module: DIMM 0 | Bank: P0 CHANNEL A | 16384 MiB | 2667 MT/s | DDR4"
+        ),
+        "{text}",
+    );
+    assert!(text.contains("8192 MiB | 2667 MT/s | DDR4\nLogical cores: 8\n"), "{text}");
 }
 
 #[test]
@@ -268,6 +268,8 @@ fn report_uses_validated_settings_and_verified_release_stamp_without_running_it(
     paths.game_dir = base.join("game");
     paths.larp_exe = base.join("vodka.exe");
     config.launch.mfg_unlocker = base.join("private-dll-name.dll");
+    config.launch.game_display = r"\\?\DISPLAY#private#uid1".into();
+    config.launch.game_display_name = "private monitor".into();
     let settings = settings::path(&paths.data_dir);
     fs::create_dir_all(settings.parent().unwrap()).unwrap();
     fs::write(
@@ -301,6 +303,7 @@ fn report_uses_validated_settings_and_verified_release_stamp_without_running_it(
         "series-s",
         "upscaler_mode",
         "native",
+        "\"gameDisplay\":\"specific\"",
         "missing",
         "<GAME>",
         "<DATA>",
@@ -412,6 +415,20 @@ fn source_tails_are_bounded_independent_and_chronological() {
             .1
             .contains("omitted")
     );
+}
+
+#[test]
+fn a_long_failure_line_keeps_its_start_and_no_half_path() {
+    let reason = "larp: host GPU failure: device removed (0x887A0006)";
+    let long = format!("{reason}{}", r"; list 1 at C:\Users\Some Body\file".repeat(400));
+    let kept = shortened(&long);
+    assert!(kept.starts_with(reason) && kept.len() <= FAILURE_LINE_BYTES + 80);
+    let (start, note) = kept.split_once(" [the other ").unwrap();
+    assert!(start.ends_with(r"C:\Users\Some Body\file"), "{start}");
+    assert_eq!(note, format!("{} bytes of this line left out]", long.len() - start.len()));
+    assert_eq!(shortened(reason), reason);
+    // Characters of more than one byte at the limit.
+    assert!(shortened(&format!("a, {}", "李".repeat(MAX_LINE_BYTES))).starts_with("a [the other"));
 }
 
 fn play_line(history: &mut History, source: &'static str, text: &str, crash: Option<&Crash>) {

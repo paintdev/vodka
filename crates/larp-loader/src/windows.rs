@@ -413,6 +413,19 @@ impl LoadedImage {
         }
     }
 
+    /// Runs the DLL's `DLL_PROCESS_ATTACH` during startup boot before
+    /// `spawn_main` publishes all startup images atomically.
+    ///
+    /// # Safety
+    /// Runs title code. Imports must be bound first, and dependencies attached.
+    unsafe fn attach_during_boot(&self) -> Result<()> {
+        // SAFETY: forwarded from the caller.
+        if unsafe { self.notify(DLL_PROCESS_ATTACH, true, std::ptr::null_mut()) } == Some(0) {
+            bail!("DllMain returned FALSE");
+        }
+        Ok(())
+    }
+
     /// Initialises a DLL as the Windows loader would: its TLS callbacks,
     /// then `DllMain(DLL_PROCESS_ATTACH)`. From then on it hears of every
     /// thread start and end (see `threads`).
@@ -422,9 +435,7 @@ impl LoadedImage {
     /// depends on attached.
     pub unsafe fn attach(&self) -> Result<()> {
         // SAFETY: forwarded from the caller.
-        if unsafe { self.notify(DLL_PROCESS_ATTACH, true, std::ptr::null_mut()) } == Some(0) {
-            bail!("DllMain returned FALSE");
-        }
+        unsafe { self.attach_during_boot() }?;
         crate::threads::attached(self.base());
         Ok(())
     }
@@ -489,16 +500,23 @@ impl LoadedImage {
             .name("title-main".into())
             .stack_size(stack)
             .spawn(move || {
+                crate::threads::begin_boot_attach();
                 on_start();
                 #[cfg(feature = "diagnostics")]
                 crate::tls_watch::arm_this_thread();
+                let mut attached_bases = Vec::with_capacity(dlls.len() + 1);
                 for (name, dll) in &dlls {
                     // SAFETY: forwarded from the caller of `spawn_main`.
-                    unsafe { dll.attach() }.with_context(|| format!("attaching {name}"))?;
+                    unsafe { dll.attach_during_boot() }.with_context(|| format!("attaching {name}"))?;
+                    attached_bases.push(dll.base());
                 }
                 // SAFETY: forwarded from the caller of `spawn_main`.
                 unsafe { self.run_tls_callbacks(DLL_PROCESS_ATTACH) };
-                crate::threads::attached(self.base());
+                attached_bases.push(self.base());
+                // Publish all startup DLLs and the exe atomically only after
+                // every `DLL_PROCESS_ATTACH` and TLS callback has finished so
+                // concurrent threads never observe half-initialized DLLs.
+                crate::threads::publish_boot_attached(&attached_bases);
                 type Entry = unsafe extern "system" fn(*mut c_void) -> u32;
                 // SAFETY: the entry RVA came from the original image header.
                 let entry: Entry =

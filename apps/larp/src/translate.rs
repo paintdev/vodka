@@ -220,8 +220,8 @@ pub fn run(
     jobs: Option<usize>,
 ) -> Result<()> {
     let paths = crate::default_paths(paths)?;
-    // As the layer does, with our replacements (`shader_replace`) and AMD built-ins.
-    crate::guarded::open()?;
+    // As the layer does, with our replacements (`shader_replace`).
+    shader_replace::open().map_err(anyhow::Error::msg)?;
     // `LARP_HOST_MAX_WAVE=32`: translate as for a host whose waves have
     // at most 32 lanes (as the runtime does on such a card).
     if let Some(n) = std::env::var("LARP_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
@@ -242,7 +242,7 @@ pub fn run(
         );
     }
     let device = open_host(pipelines, larp_gpu::shader_cache::pipeline_host)?.map(|h| (h, host::stub_ps()));
-    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let logical = larp_core::processors().map_or(4, |n| n.get());
     let threads = worker_threads(
         jobs, logical, pipelines, emit::host_is_amd(), larp_gpu::pipeline::compile_slots,
     );
@@ -522,7 +522,9 @@ fn translate_program(
             if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                 let label = || format!("{} {:?}", example(), p.stage);
                 *counter(t, p.stage, 0) += 1;
-                match emit::emit(container, p, &program, &s, &i, &r) {
+                let result = emit::emit(container, p, &program, &s, &i, &r);
+                digests::report_placement_skip();
+                match result {
                     Ok(mut shader) => {
                         *counter(t, p.stage, 1) += 1;
                         emitted = true;

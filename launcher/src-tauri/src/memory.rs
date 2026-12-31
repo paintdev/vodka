@@ -19,9 +19,8 @@ pub(crate) struct MemoryModule {
     pub array_handle: u16,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ChannelLayout {
-    #[default]
     Unknown,
     Single,
     SameChannel(char),

@@ -457,6 +457,11 @@ fn copies_written<T>(writes: &[usize], buffered: &HashMap<usize, T>, owed: bool)
 /// submission with a host copy already made.
 pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> {
     let mut work: Vec<(Arc<Kept>, Arc<HostTexture>)> = Vec::new();
+    // Newly registered textures (`kepts.first`) may be in graphics-only layouts
+    // (e.g. RENDER_TARGET / DEPTH_STENCIL_WRITE); only drain them on GRAPHICS
+    // submissions so a COMPUTE list never emits illegal graphics layout barriers
+    // (`Andbal23/RadeonVI`, GPL-3.0-or-later).
+    let on_graphics = runs.first().is_some_and(|run| !run.compute);
     let any_first = {
         let kepts = kept();
         if kepts.by_resource.is_empty() {
@@ -471,7 +476,7 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
                 }
             });
         }
-        !kepts.first.is_empty()
+        on_graphics && !kepts.first.is_empty()
     };
     if any_first {
         let mut first = std::mem::take(&mut kept_mut().first);

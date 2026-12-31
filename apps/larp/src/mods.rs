@@ -180,8 +180,14 @@ fn resolution_path(requested: Option<(u32, u32)>, toggled: bool) -> ResolutionPa
     }
 }
 
-/// Start only the patches needed by the selected output. Hosted sizes leave
-/// heap, page pool and back-buffer sizing to the runtime.
+/// Prepare only the patches needed by the selected output. Hosted sizes leave
+/// heap, page pool and back-buffer sizing to the runtime. An automatic size is
+/// that of the display the game opens on (`run::remember_window` before this).
+///
+/// Memory patching itself is deferred until [`apply_ultrawide`] is called
+/// synchronously from `run::run`, preventing any `VirtualProtect` TOCTOU race
+/// with `larp_loader::load` (`tls::redirect`), `subrender::recording_threads`,
+/// or `run.rs` hooks.
 pub fn start_ultrawide(game_dir: Option<&Path>) {
     let toggled = std::env::var("LARP_ULTRAWIDE").is_ok_and(|v| v.trim() == "1");
     let custom = match resolution_path(requested_resolution(), toggled) {
@@ -192,7 +198,9 @@ pub fn start_ultrawide(game_dir: Option<&Path>) {
     let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("ultrawide"))) else {
         return;
     };
-    let started = larp_ultrawide::start_at(dir, game_dir.map(Path::to_path_buf), custom);
+    let started = larp_ultrawide::prepare_at(dir, game_dir.map(Path::to_path_buf), custom, || {
+        larp_gpu::windowplace::target().map(|t| t.size)
+    });
     if started.patching
         && let Some(output) = started.res
     {
@@ -214,6 +222,13 @@ pub fn start_ultrawide(game_dir: Option<&Path>) {
             started.ini.display()
         ),
     }
+}
+
+/// Synchronously applies and settles any ultrawide patches prepared by
+/// [`start_ultrawide`] onto the mapped title image at `base`. Safe to call
+/// multiple times; a no-op when ultrawide patching was not requested.
+pub fn apply_ultrawide(base: usize) -> bool {
+    larp_ultrawide::apply_and_settle(base)
 }
 
 fn requested_resolution() -> Option<(u32, u32)> {

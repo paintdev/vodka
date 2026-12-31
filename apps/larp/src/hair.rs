@@ -1,4 +1,4 @@
-//! Ported from larp-more-better v0.6.3 `apps/larp/src/hair.rs` (GPL-3.0-or-later)
+﻿//! Ported from larp-more-better v0.6.3 `apps/larp/src/hair.rs` (GPL-3.0-or-later)
 //! via VGLALALA/vodka-rdna.
 //!
 //! Hair shadowed in the sun with the title's own `rt_local_shadows` (Low): larp-more-better

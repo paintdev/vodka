@@ -1,5 +1,7 @@
 //! Window geometry belongs beside the launcher config, including in portable mode.
 //! Keep it out of frontend config snapshots so delayed UI saves can't undo a move.
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     fs,
     path::Path,
@@ -226,6 +228,47 @@ fn webview_directory(base: &Path) -> anyhow::Result<std::path::PathBuf> {
     Ok(path)
 }
 
+#[cfg(windows)]
+static RECOVERY_PROFILE: AtomicBool = AtomicBool::new(false);
+
+/// For launcher.log, once per start of the launcher.
+pub(crate) fn recovery_profile_note() -> Option<&'static str> {
+    #[cfg(windows)]
+    if RECOVERY_PROFILE.swap(false, Ordering::Relaxed) {
+        return Some("The launcher window could not open its WebView profile and uses the recovery profile (webview-recovery). Interface settings kept in the normal profile are not loaded.");
+    }
+    None
+}
+
+// Try a separate persistent profile once. Never rename or delete the user's data.
+// The main profile is still tried first on every launch, so it is used again as
+// soon as it works (for example after a WebView2 update). The note goes to stderr
+// like the hidden window's below: launcher.log is not open yet. The next run
+// that opens it adds `recovery_profile_note`.
+#[cfg(any(windows, test))]
+fn with_profile_retry<T, E: std::fmt::Display>(
+    base: &Path,
+    first: Result<T, E>,
+    can_retry: impl FnOnce() -> bool,
+    retry: impl FnOnce(std::path::PathBuf) -> Result<T, E>,
+) -> Result<T, E> {
+    match first {
+        Err(err) if err.to_string().to_ascii_lowercase().contains("failed to create webview") && can_retry() => {
+            let profile = base.join("webview-recovery");
+            if std::fs::create_dir_all(&profile).is_err() {
+                return Err(err);
+            }
+            eprintln!(
+                "WebView profile in {} could not be opened ({err}); using the recovery profile in {}",
+                base.join("webview").display(),
+                profile.display()
+            );
+            retry(profile).map_err(|_| err)
+        }
+        result => result,
+    }
+}
+
 // WebView2 can reject a hidden window with an invalid handle (#1301).
 // Check the manager after failure, since creation can register the window
 // before returning an error. Both paths use the same saved placement below.
@@ -259,7 +302,7 @@ fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
 fn preset_caption(preset: &str) -> Option<u32> {
     // shell.css uses --bg for --frame. Store palette.ts colors in COLORREF order (0x00BBGGRR).
     Some(match preset {
-        "ember" => 0x000a_0b0c,
+        "ember" => 0x0045_0f2a,
         "obsidian" => 0x000c_0c0c,
         "paper" => 0x00f3_f6f7,
         "vice" => 0x0014_070b,
@@ -282,7 +325,7 @@ fn caption_colorref_and_dark(theme: Option<&Theme>) -> (u32, bool) {
                 .map(|(r, g, b)| u32::from_le_bytes([r, g, b, 0]))
                 .or_else(|| preset_caption(&t.preset))
         })
-        .unwrap_or(0x000a_0b0c);
+        .unwrap_or(0x0045_0f2a);
     let [r, g, b, _] = colorref.to_le_bytes();
     let luminance = 0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b);
     (colorref, luminance < 140.0)
@@ -298,15 +341,17 @@ fn caption_colorref_and_dark(theme: Option<&Theme>) -> (u32, bool) {
 #[cfg(windows)]
 mod custom_frame {
     use windows::Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
             Dwm::{
                 DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
                 DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
             },
             Gdi::{
-                GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
-                MonitorFromWindow,
+                ClientToScreen, CreateSolidBrush, DCX_CACHE, DCX_WINDOW, DeleteObject,
+                ExcludeClipRect, FillRect, GetDCEx, GetMonitorInfoW, HMONITOR,
+                MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow,
+                ReleaseDC,
             },
         },
         UI::{
@@ -499,8 +544,7 @@ mod custom_frame {
     }
 
     fn paint_chrome(hwnd: HWND, color: u32, dark: bool) {
-        // Tao leaves narrow non-client strips on all four edges. Paint both
-        // surfaces to match --frame, even when Windows uses a different theme.
+        // Match the DWM frame to --frame, even when Windows uses a different theme.
         for (attribute, value) in [
             (DWMWA_USE_IMMERSIVE_DARK_MODE, u32::from(dark)),
             (DWMWA_BORDER_COLOR, color),
@@ -516,6 +560,40 @@ mod custom_frame {
         }
     }
 
+    // Without WS_CAPTION, DefWindowProc draws the classic light sizing border.
+    // DWMWA_BORDER_COLOR only covers the outer DWM frame, so fill the strip
+    // between that frame and the client area here (newpdv, #5063).
+    fn paint_strips(hwnd: HWND, color: u32) {
+        // SAFETY: called on the owning thread. The client area is excluded, so
+        // the fill never touches the webview. DC and brush are released below.
+        unsafe {
+            let (mut window, mut client, mut origin) =
+                (RECT::default(), RECT::default(), POINT::default());
+            if GetWindowRect(hwnd, &mut window).is_err()
+                || GetClientRect(hwnd, &mut client).is_err()
+                || !ClientToScreen(hwnd, &mut origin).as_bool()
+            {
+                return;
+            }
+            let dc = GetDCEx(Some(hwnd), None, DCX_WINDOW | DCX_CACHE);
+            if dc.is_invalid() {
+                return;
+            }
+            let (x, y) = (origin.x - window.left, origin.y - window.top);
+            ExcludeClipRect(dc, x, y, x + client.right, y + client.bottom);
+            let bounds = RECT {
+                left: 0,
+                top: 0,
+                right: window.right - window.left,
+                bottom: window.bottom - window.top,
+            };
+            let brush = CreateSolidBrush(COLORREF(color));
+            FillRect(dc, &bounds, brush);
+            let _ = DeleteObject(brush.into());
+            ReleaseDC(Some(hwnd), dc);
+        }
+    }
+
     pub(super) fn set_chrome(hwnd: HWND, color: u32, dark: bool) {
         // Pack the 24-bit COLORREF and dark flag into the subclass reference
         // data. WM_NCDESTROY removes it with the subclass, without allocation.
@@ -524,6 +602,7 @@ mod custom_frame {
         unsafe {
             if GetWindowSubclass(hwnd, Some(frame), FRAME_ID, None).as_bool() {
                 let _ = SetWindowSubclass(hwnd, Some(frame), FRAME_ID, data);
+                paint_strips(hwnd, color);
             }
         }
         paint_chrome(hwnd, color, dark);
@@ -542,6 +621,15 @@ mod custom_frame {
                 (*(l.0 as *mut STYLESTRUCT)).styleNew &= !WS_CAPTION.0;
             } else if msg == WM_NCDESTROY {
                 let _ = RemoveWindowSubclass(hwnd, Some(frame), id);
+            } else if msg == WM_NCACTIVATE {
+                // -1 keeps DefWindowProc from drawing the classic border. Tao
+                // still sees the message and tracks the focus.
+                return DefSubclassProc(hwnd, msg, w, LPARAM(-1));
+            } else if msg == WM_NCPAINT
+                && let Some((color, _)) = cached_chrome(hwnd)
+            {
+                paint_strips(hwnd, color);
+                return LRESULT(0);
             }
             let res = DefSubclassProc(hwnd, msg, w, l);
             if msg == WM_WINDOWPOSCHANGING
@@ -657,6 +745,39 @@ mod custom_frame {
             ).is_ok() {
                 assert_eq!(corner, DWMWCP_ROUND);
             }
+            assert!(!IsWindowVisible(hwnd).as_bool());
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_classic_border_is_never_drawn_once_the_theme_is_known() {
+        use std::cell::RefCell;
+        use windows::core::w;
+        thread_local! {
+            static SEEN: RefCell<Vec<(u32, isize)>> = const { RefCell::new(Vec::new()) };
+        }
+        // Installed first, so it gets what `frame` passes on (as tao does).
+        unsafe extern "system" fn below(
+            hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize,
+        ) -> LRESULT {
+            if matches!(msg, WM_NCPAINT | WM_NCACTIVATE) {
+                SEEN.with_borrow_mut(|seen| seen.push((msg, l.0)));
+            }
+            // SAFETY: forwards the message Windows passed in.
+            unsafe { DefSubclassProc(hwnd, msg, w, l) }
+        }
+        // SAFETY: a hidden test window on this thread, destroyed before return.
+        unsafe {
+            let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), w!(""),
+                WS_OVERLAPPEDWINDOW, 20, 20, 1040, 700, None, None, None, None).unwrap();
+            assert!(SetWindowSubclass(hwnd, Some(below), 7, 0).as_bool());
+            install(hwnd);
+            set_chrome(hwnd, 0x00_20_18_10, true);
+            SEEN.with_borrow_mut(Vec::clear);
+            SendMessageW(hwnd, WM_NCPAINT, Some(WPARAM(1)), Some(LPARAM(0)));
+            SendMessageW(hwnd, WM_NCACTIVATE, Some(WPARAM(1)), Some(LPARAM(0)));
+            assert_eq!(SEEN.take(), [(WM_NCACTIVATE, -1)]);
             assert!(!IsWindowVisible(hwnd).as_bool());
             DestroyWindow(hwnd).unwrap();
         }
@@ -977,16 +1098,25 @@ pub fn open(app: &AppHandle) -> anyhow::Result<()> {
     });
 
     let directory = webview_directory(base)?;
-    let build = |visible| {
+    let build_in = |dir: std::path::PathBuf, visible: bool| {
         tauri::WebviewWindowBuilder::from_config(app, config)?
-            .data_directory(directory.clone())
+            .data_directory(dir)
             .visible(visible)
             .build()
     };
+    // Each profile gets the hidden, then the visible attempt (#1301).
     #[cfg(windows)]
-    let webview = build_windows_webview(build, || app.get_webview_window("main").is_some());
+    let webview = with_profile_retry(
+        base,
+        build_windows_webview(|visible| build_in(directory.clone(), visible), || app.get_webview_window("main").is_some()),
+        || app.get_webview_window("main").is_none() && tauri::webview_version().is_ok(),
+        |profile| {
+            build_windows_webview(|visible| build_in(profile.clone(), visible), || app.get_webview_window("main").is_some())
+                .inspect(|_| RECOVERY_PROFILE.store(true, Ordering::Relaxed))
+        },
+    );
     #[cfg(not(windows))]
-    let webview = build(false);
+    let webview = build_in(directory, false);
     #[cfg(target_os = "linux")]
     let webview = webview.map_err(|e| anyhow::anyhow!(
         "Cannot create the launcher window. Check WebKitGTK 4.1 and your desktop session. You can also use linux/run.sh. {e}"
@@ -1173,6 +1303,23 @@ mod tests {
     }
 
     #[test]
+    fn profile_retry_is_limited_to_webview_creation_and_preserves_the_original_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let failed = "runtime error: Failed to create webview";
+        let recovered = with_profile_retry(root, Err(failed), || true, |path| {
+            assert_eq!(path, root.join("webview-recovery"));
+            assert!(path.is_dir());
+            Ok(1)
+        });
+        assert_eq!(recovered, Ok(1));
+        assert_eq!(with_profile_retry(root, Err(failed), || true, |_| Err::<(), _>("other")), Err(failed));
+        assert_eq!(with_profile_retry(root, Err(failed), || false, |_| panic!()), Err::<(), _>(failed));
+        assert_eq!(with_profile_retry(root, Err("other"), || panic!(), |_| panic!()), Err::<(), _>("other"));
+        assert_eq!(with_profile_retry(root, Ok::<_, &str>(1), || panic!(), |_| panic!()), Ok(1));
+    }
+
+    #[test]
     fn blocked_webview_directory_reports_the_path_and_leaves_the_file_intact() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("webview");
@@ -1343,7 +1490,7 @@ mod tests {
     #[test]
     fn every_palette_has_an_explicit_windows_caption() {
         for (preset, [r, g, b], dark) in [
-            ("ember", [0x0c, 0x0b, 0x0a], true),
+            ("ember", [0x2a, 0x0f, 0x45], true),
             ("obsidian", [0x0c, 0x0c, 0x0c], true),
             ("paper", [0xf7, 0xf6, 0xf3], false),
             ("vice", [0x0b, 0x07, 0x14], true),
@@ -1369,7 +1516,7 @@ mod tests {
 
     #[test]
     fn windows_frame_uses_valid_bg_or_preset_regardless_of_panel_color() {
-        assert_eq!(caption_colorref_and_dark(None), (0x000a_0b0c, true));
+        assert_eq!(caption_colorref_and_dark(None), (0x0045_0f2a, true));
         let mut custom = Theme {
             preset: "paper".into(),
             colors: Default::default(),

@@ -9,6 +9,10 @@ on:
       - 'crates/**'
       - 'launcher/**'
       - '!launcher/**/*.md'
+      - 'native/**'
+      - '!native/**/*.md'
+      - 'patches/**'
+      - '!patches/**/*.md'
       - 'shaders/**'
       - '!shaders/**/*.md'
       - 'third-party/**'
@@ -19,6 +23,7 @@ on:
       - 'rust-toolchain.toml'
       - '.cargo/**'
       - 'scripts/build-release.ps1'
+      - 'scripts/fetch-ffx.ps1'
       - 'scripts/vodka-setup.nsi'
       - 'scripts/get-runtimes.ps1'
   workflow_dispatch:
@@ -117,6 +122,10 @@ jobs:
           & $dxcExe --version
           if ($LASTEXITCODE -ne 0) { throw "Pinned DXC failed version check (exit $LASTEXITCODE)." }
           [IO.File]::AppendAllLines($env:GITHUB_ENV, [string[]]@("DXC=$dxcExe"), (New-Object Text.UTF8Encoding($false)))
+          [IO.File]::AppendAllLines($env:GITHUB_PATH, [string[]]@($dxcDir), (New-Object Text.UTF8Encoding($false)))
+
+      - name: Fetch FidelityFX SDK v2.4.0 shader sources
+        run: .\scripts\fetch-ffx.ps1
 
       - name: Build Windows portable ZIP and NSIS setup installer
         run: .\scripts\build-release.ps1

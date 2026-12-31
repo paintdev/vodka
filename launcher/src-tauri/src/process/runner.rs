@@ -1,5 +1,31 @@
 use super::*;
 
+// umu probes our Wine Z: argument as a Unix path. Keep passing that argument
+// for GE's stdout and exit status. Only clarify the exact probe for the
+// verified core, without claiming that the guest has actually started.
+#[cfg(target_os = "linux")]
+fn proton_core(command: &Command) -> Option<PathBuf> {
+    let value = |name: &str| command.get_envs().find(|(key, _)| *key == name)?.1;
+    if value("VODKA_RUNNER")? != "proton" {
+        return None;
+    }
+    Some(PathBuf::from(value("VODKA_EXPECTED_CORE")?))
+}
+
+#[cfg(target_os = "linux")]
+fn clarify_umu_probe(line: &mut Line, core: &Path) {
+    if line.source == "stderr"
+        && let Some(path) = line.text.strip_prefix("WARNING: Executable not found: Z:")
+        && core.is_absolute()
+        && core.file_name().is_some_and(|name| name == "vodka.exe")
+        && core.to_str().is_some_and(|native| native.replace('/', "\\") == path)
+        && core.symlink_metadata().is_ok_and(|m| m.is_file())
+        && File::open(core).is_ok()
+    {
+        line.text = "umu could not check the Wine path. The launcher verified vodka.exe on Linux.".into();
+    }
+}
+
 const MAX_LAUNCHER_LOG_BYTES: u64 = 5 * 1024 * 1024;
 
 fn open_launcher_log(logs: &Path) -> std::io::Result<File> {
@@ -206,8 +232,19 @@ impl Runner {
         let vendor = hardware.vendor_id;
         let nvidia = configure_for_vendor(&mut config, kind, vendor)?;
         self.check_cancelled()?;
-        let first = planned(&ctx, &config, &root, kind, false)?;
+        #[cfg(windows)]
+        if native::chosen(&config, kind)
+            && let Some(why) = native::refused(&hardware.arch, &hardware.os)
+        {
+            anyhow::bail!(why);
+        }
+        let mut first = planned(&ctx, &config, &root, kind, false)?;
         self.check_cancelled()?;
+        #[cfg(windows)]
+        if kind == Kind::Play && native::chosen(&config, kind) {
+            crate::save_import::before_native(&config.paths.data_dir)
+                .context("Your saves could not be backed up, so the native renderer was not started. Free up space on their drive or choose Normal under Settings → Graphics → Renderer.")?;
+        }
         let overrides = if kind == Kind::Play {
             let changes = ctx.settings_changes(&config, changes);
             Some(settings::save(&config.paths.data_dir, &changes)?)
@@ -227,6 +264,24 @@ impl Runner {
             status: Status::starting(kind),
             attempt,
         };
+        let base = base.to_owned();
+        let custom_env = config::custom_env(&config.launch.custom_env).unwrap_or_default();
+        if !custom_env.is_empty() {
+            let list: Vec<_> = custom_env.iter().map(|(name, value)| format!("{name}={value}")).collect();
+            output.note(format!("Environment variables from Settings → Advanced: {}", list.join("; ")));
+        }
+        let user_details = std::env::var_os(gpu_details::SWITCH).or_else(|| {
+            let (_, value) = custom_env.iter().find(|(name, _)| name == gpu_details::SWITCH)?;
+            Some(value.into())
+        });
+        if gpu_details::apply(&mut first, kind, &config.launch, &base, user_details.as_deref()) {
+            output.note("Light GPU crash details are on for this run (LARP_D3D12_DRED=hw) because an earlier one ended in a graphics failure. You can turn this off in Settings → Advanced.");
+            output
+                .history
+                .lock()
+                .unwrap()
+                .adjusted(attempt, "LARP_D3D12_DRED=hw (after a graphics failure)");
+        }
         let runner = self.clone();
         let operation = slot.take().expect("start reserved the operation");
         output.message(format!("Starting {}", kind.label()));
@@ -242,6 +297,9 @@ impl Runner {
                 kind.label(),
                 config.paths.larp_exe.display()
             ));
+            if let Some(note) = crate::window_state::recovery_profile_note() {
+                output.note(note);
+            }
             if quick_play
                 && let Some(warning) = crate::quick_play::pairing_warning(&config.paths.larp_exe)
             {
@@ -265,6 +323,12 @@ impl Runner {
             // A signal delivery or wait error is a failure even after Stop.
             output.status.cancelled =
                 cancelled && result.as_ref().err().is_none_or(|e| e.is::<Cancelled>());
+            if kind == Kind::Play
+                && !output.status.cancelled
+                && result.as_ref().is_ok_and(|report| report.exit.success())
+            {
+                gpu_details::after_run(&base, &config.launch, user_details.as_deref(), None);
+            }
             let message = if output.status.cancelled {
                 if kind == Kind::Play {
                     "Game stopped".into()
@@ -314,6 +378,9 @@ impl Runner {
                         "Shader preparation incomplete".into()
                     }
                     Ok(report) if report.exit.success() => format!("{} finished", kind.label()),
+                    Ok(report) if kind == Kind::Play && report.diagnostics.window_closed => {
+                        format!("{} finished", kind.label())
+                    }
                     Ok(report) if kind == Kind::Profile && report.exit.code() == Some(3) => {
                         "NVIDIA shader profile needs no changes".into()
                     }
@@ -322,12 +389,30 @@ impl Runner {
                         if kind == Kind::Profile && report.exit.code() == Some(2) {
                             "NVIDIA shader profile requires administrator rights".into()
                         } else {
-                            let (message, startup_error, crash) =
+                            let (message, hardware_hint, startup_error, mut crash) =
                                 diagnose_exit(kind, &report, &root, &config.paths.data_dir, vendor);
+                            if let Some(crash) = &mut crash
+                                && gpu_details::after_run(
+                                    &base,
+                                    &config.launch,
+                                    user_details.as_deref(),
+                                    Some(crash.id),
+                                )
+                            {
+                                crash.details_follow();
+                            }
+                            #[cfg(windows)]
+                            if let Some(crash) = &mut crash
+                                && native::chosen(&config, kind)
+                            {
+                                crash.step_before_report(crash::NATIVE_STEP);
+                            }
                             output.status.startup_error = startup_error;
                             output.status.crash = crash;
-                            if let Some(hint) =
-                                report.diagnostics.archive_hint(kind, report.exit.code())
+                            if let Some(hint) = report
+                                .diagnostics
+                                .archive_hint(kind, report.exit.code())
+                                .or(hardware_hint)
                             {
                                 output.note(message);
                                 hint.to_owned()
@@ -368,6 +453,15 @@ impl Runner {
         output: &mut Output,
     ) -> Result<RunReport> {
         let kind = output.status.kind;
+        #[cfg(windows)]
+        if native::chosen(config, kind) {
+            let shown = std::cell::RefCell::new(&mut *output);
+            native::ensure_there(root, || {
+                shown.borrow_mut().message("Downloading the native renderer…");
+                crate::updater::fetch_native(root, &|_, _| {})
+            })?;
+            self.check_cancelled()?;
+        }
         if apply_truekeys_compat(
             &mut first,
             kind,
@@ -440,13 +534,13 @@ impl Runner {
         }
         if report.diagnostics.preparation.console_rejected {
             anyhow::bail!(
-                "The selected vodka.exe is from an older release that does not support --console. Choose the bundled vodka.exe in Settings → Launcher → Folders → VODKA REVIVED core."
+                "The selected vodka.exe is from an older release that does not support --console. Choose the bundled vodka.exe in Settings → Launcher → Folders → VODKA core."
             );
         }
         if report.unknown_prepare {
             ensure!(
                 mode != "balanced",
-                "Balanced requires a newer VODKA REVIVED core. Update or choose Fast or Full."
+                "Balanced requires a newer VODKA core. Update or choose Fast or Full."
             );
         }
         Ok(report.unknown_prepare)
@@ -463,7 +557,15 @@ impl Runner {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
+        #[cfg(target_os = "linux")]
+        let core = proton_core(&command);
         let mut running = crate::platform::RunningChild::spawn(command, &mut output.installation)?;
+        let mut playtime = crate::playtime::Session::start(
+            &output.app.state::<crate::Launcher>().base,
+            output.status.kind,
+            crate::platform::WRAPPED,
+            Instant::now(),
+        );
         // The Unix wrapper's PID cannot identify a guest crash record.
         let pid = if !crate::platform::WRAPPED {
             running.child.id()
@@ -474,8 +576,6 @@ impl Runner {
         let stderr = running.child.stderr.take().unwrap();
 
         if output.status.kind == Kind::Play {
-            #[cfg(windows)]
-            crate::platform::allow_foreground(pid);
             output.message(if !crate::platform::WRAPPED {
                 "Game running"
             } else {
@@ -521,7 +621,11 @@ impl Runner {
                 }
             }
             let mut update = None;
-            for line in &lines {
+            for line in &mut lines {
+                #[cfg(target_os = "linux")]
+                if let Some(core) = &core {
+                    clarify_umu_probe(line, core);
+                }
                 let lower = line.text.to_ascii_lowercase();
                 if crate::platform::WRAPPED
                     && !guest_started
@@ -529,6 +633,9 @@ impl Runner {
                     && (lower.contains("larp_gpu::") || lower.contains("larp_loader::"))
                 {
                     guest_started = true;
+                    if let Some(session) = &mut playtime {
+                        session.guest_started(Instant::now());
+                    }
                     output.message("Game running");
                     if minimize_window && let Some(window) = output.app.get_webview_window("main") {
                         let _ = window.minimize();
@@ -537,7 +644,7 @@ impl Runner {
                 diagnostics.observe(output.status.kind, line, &lower);
                 if crate::platform::WRAPPED && output.status.kind == Kind::Shaders {
                     if log_file.is_none()
-                        && let Some(path) = line.text.strip_prefix("VODKA REVIVED log: ").or_else(|| line.text.strip_prefix("VODKA log: "))
+                        && let Some(path) = line.text.strip_prefix("VODKA log: ")
                     {
                         let trimmed = path.trim();
                         if !trimmed.is_empty() {
@@ -547,7 +654,8 @@ impl Runner {
                     diagnostics.preparation.combined(line);
                 }
                 unknown_prepare |= unsupported_preparation(&lower);
-                if output.status.kind == Kind::Shaders {
+                // (The native renderer prepares before it plays, if that was not done.)
+                if output.status.kind == Kind::Shaders || line.text.starts_with("PROGRESS ") {
                     if let Some((done, total)) = progress(&line.text) {
                         output.status.done = Some(done);
                         output.status.total = Some(total);
@@ -565,7 +673,14 @@ impl Runner {
             }
             if exit.is_none() {
                 let cancelled = self.active.lock().unwrap().cancelled;
-                exit = match running.poll(cancelled) {
+                let polled = running.poll(cancelled);
+                // Finish at the last poll, before draining inherited pipes or returning an error.
+                if let Some(session) = &mut playtime
+                    && session.observe(Instant::now(), &polled)
+                {
+                    let _ = output.app.emit("playtime-changed", ());
+                }
+                exit = match polled {
                     Ok(status) => status,
                     Err(error) => {
                         // A failed signal must surface promptly. Keep a reaper
@@ -605,6 +720,43 @@ impl Runner {
             diagnostics,
         })
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn umu_probe_requires_the_exact_readable_proton_core() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Games & Tools");
+    fs::create_dir(&root).unwrap();
+    let core = root.join("vodka.exe");
+    let mut command = Command::new("bash");
+    command.env("VODKA_EXPECTED_CORE", &core).env("VODKA_RUNNER", "wine");
+    assert!(proton_core(&command).is_none());
+    command.env("VODKA_RUNNER", "proton");
+    assert_eq!(proton_core(&command).as_ref(), Some(&core));
+    let warning = format!(
+        "WARNING: Executable not found: Z:{}",
+        core.to_str().unwrap().replace('/', "\\")
+    );
+    let check = |source, text: &str| {
+        let mut line = Line { source, text: text.into() };
+        clarify_umu_probe(&mut line, &core);
+        line.text
+    };
+    assert_eq!(check("stderr", &warning), warning);
+    fs::write(&core, b"fixture").unwrap();
+    assert!(check("stderr", &warning).contains("verified vodka.exe"));
+    assert_eq!(check("stdout", &warning), warning);
+    for other in [
+        warning.replace("Games", "Other"),
+        format!("{warning}.bak"),
+        format!("title said: {warning}"),
+    ] {
+        assert_eq!(check("stderr", &other), other);
+    }
+    fs::remove_file(&core).unwrap();
+    std::os::unix::fs::symlink("/dev/null", &core).unwrap();
+    assert_eq!(check("stderr", &warning), warning);
 }
 
 #[test]

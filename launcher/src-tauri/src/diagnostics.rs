@@ -1,4 +1,6 @@
 //! A local, opt-in report. Never send logs, paths or settings in the issue URL.
+mod evidence;
+mod frames;
 mod redact;
 #[cfg(test)]
 mod tests;
@@ -28,8 +30,10 @@ pub(crate) const ISSUE_URL: &str = concat!(
 
 const MAX_LINES: usize = 100;
 const MAX_LINE_BYTES: usize = 4096;
+// The core's own last words, such as why the graphics device was removed.
+const FAILURE_LINE_BYTES: usize = 8 * 1024;
 const SOURCE_BYTES: usize = 12 * 1024;
-const REPORT_BYTES: usize = 48 * 1024;
+pub(crate) const REPORT_BYTES: usize = 60 * 1024;
 // A snapshot holds allow-listed choices only. Cap it anyway.
 const SNAPSHOT_BYTES: usize = 4 * 1024;
 // "-- attempt #4294967295 --" and its newline.
@@ -156,6 +160,8 @@ pub(crate) struct History {
     attempts: u32,
     latest: Option<Attempt>,
     failed: Option<Attempt>,
+    evidence: evidence::Evidence,
+    frames: frames::Frames,
 }
 
 impl History {
@@ -229,16 +235,21 @@ impl History {
             self.crash = Some((attempt, crash.clone()));
         }
         for event in events {
+            // The title's crash reporter lists its own setup, 40 lines and
+            // more, right behind the crash.
+            if event.line.text.contains(" INFO title: BacktraceBreakpad:") {
+                continue;
+            }
+            if event.line.source == "stderr" {
+                self.evidence.record(attempt, &event.line.text);
+                self.frames.record(attempt, &event.line.text);
+            }
             let lines = &mut self.lines[event.category as usize];
             if lines.len() == MAX_LINES {
                 lines.pop_front();
             }
             let line = event.line;
-            let text = if line.text.len() > MAX_LINE_BYTES {
-                "[oversized line omitted]"
-            } else {
-                &line.text
-            };
+            let text = shortened(&line.text);
             lines.push_back((attempt, format!("[{}] {text}", line.source)));
         }
     }
@@ -288,6 +299,30 @@ impl History {
                 let _ = writeln!(report, "{line}");
             }
         }
+    }
+}
+
+/// A line as it is kept. A long one is cut between two of its parts, never
+/// inside one: half a path would get past the redaction. One without parts is
+/// left out.
+fn shortened(text: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    let most = if text.starts_with("larp: ") {
+        FAILURE_LINE_BYTES
+    } else {
+        MAX_LINE_BYTES
+    };
+    if text.len() <= most {
+        return Cow::Borrowed(text);
+    }
+    let head = &text[..text.floor_char_boundary(most)];
+    match head.rfind("; ").or_else(|| head.rfind(", ")) {
+        Some(end) => Cow::Owned(format!(
+            "{} [the other {} bytes of this line left out]",
+            &text[..end],
+            text.len() - end
+        )),
+        None => Cow::Borrowed("[oversized line omitted]"),
     }
 }
 
@@ -405,13 +440,16 @@ fn launch_choices(opt: &config::LaunchOptions) -> String {
 fn launch_values(opt: &config::LaunchOptions) -> serde_json::Map<String, serde_json::Value> {
     let serde_json::Value::Object(values) = serde_json::json!({
         "console": opt.console, "resolution": opt.resolution, "rt": opt.rt,
-        "dlssPreset": opt.dlss_preset, "dlssInt8": opt.dlss_int8,
+        "dlssPreset": opt.dlss_preset, "rrPreset": opt.rr_preset, "dlssInt8": opt.dlss_int8,
         "useMfgUnlocker": opt.use_mfg_unlocker, "asyncCompute": opt.async_compute,
         "disableNativeMods": opt.disable_native_mods, "prepareMode": opt.prepare_mode,
         "lazyPipelines": opt.lazy_pipelines, "gpuCrashDiagnostics": opt.gpu_crash_diagnostics,
+        "gpuCrashAuto": opt.gpu_crash_auto,
         "vsync": opt.vsync, "allowTearing": opt.allow_tearing, "ultrawide": opt.ultrawide,
         "mipBias": opt.mip_bias, "streamBudget": opt.stream_budget, "cardBudget": opt.card_budget,
         "keptMipsMb": opt.kept_mips_mb, "subrenderWorkers": opt.subrender_workers,
+        "renderer": opt.renderer, "resizableBar": opt.resizable_bar,
+        "gameDisplay": crate::displays::kind(&opt.game_display),
     }) else {
         unreachable!("an object literal")
     };
@@ -433,12 +471,14 @@ pub(crate) async fn build_diagnostics(
     let base = state.base.clone();
     let history = state.runner.history.lock().unwrap().clone();
     async_runtime::spawn_blocking(move || {
+        let mut hw = hardware::for_diagnostics();
+        (hw.display_width, hw.display_height) = crate::displays::output(&config).unzip();
         report(
             &config,
             &base,
             &history,
             lines_per_source.unwrap_or(40),
-            &hardware::for_diagnostics(),
+            &hw,
         )
     })
     .await
@@ -494,11 +534,7 @@ fn memory_field(value: &str) -> String {
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        "unknown".into()
-    } else {
-        trimmed.into()
-    }
+    if trimmed.is_empty() { "unknown".into() } else { trimmed.into() }
 }
 
 fn memory_lines(hw: &hardware::Hardware, scrub: Option<&Redactor>) -> Vec<String> {
@@ -506,9 +542,7 @@ fn memory_lines(hw: &hardware::Hardware, scrub: Option<&Redactor>) -> Vec<String
     if modules.is_empty() {
         return Vec::new();
     }
-    let total = modules
-        .iter()
-        .fold(0u64, |total, m| total.saturating_add(m.capacity_bytes));
+    let total = modules.iter().fold(0u64, |total, m| total.saturating_add(m.capacity_bytes));
     let gib = total as f64 / (1u64 << 30) as f64;
     let size = if (gib - gib.round()).abs() < 0.05 {
         format!("{gib:.0} GB")
@@ -522,11 +556,7 @@ fn memory_lines(hw: &hardware::Hardware, scrub: Option<&Redactor>) -> Vec<String
     } else {
         String::new()
     };
-    let unit = if modules.len() == 1 {
-        "module"
-    } else {
-        "modules"
-    };
+    let unit = if modules.len() == 1 { "module" } else { "modules" };
     let mut lines = vec![format!(
         "Memory: {size}, {} {unit}, {}{speed}",
         modules.len(),
@@ -574,10 +604,11 @@ fn report(
     let mut devices = gpu_lines(hw, Some(&scrub));
     devices.extend(memory_lines(hw, Some(&scrub)));
     let mut text = format!(
-        "VODKA REVIVED diagnostics\nLauncher {version} (build {launcher_build})\nRuntime {runtime} (build {})\n\
-         OS: {}\n{}\nLogical cores: {}\n",
+        "VODKA diagnostics\nLauncher {version} (build {launcher_build})\nRuntime {runtime} (build {})\n\
+         OS: {}\nProcessor: {}\n{}\nLogical cores: {}\n",
         build.as_deref().unwrap_or(UNKNOWN),
         scrub.line(&hw.os),
+        crate::cpu::name().map_or_else(|| UNKNOWN.to_owned(), |name| scrub.line(&name)),
         devices.join("\n"),
         hw.logical_cores,
     );
@@ -675,6 +706,10 @@ fn report(
             .unwrap_or("none")
     );
     history.append_attempts(&mut text, &scrub, &current);
+    history.frames.append(&mut text);
+    if count > 0 {
+        history.evidence.append(&mut text, |line| scrub.line(line));
+    }
     history.append_logs(&mut text, &scrub, count);
     text.truncate(text.floor_char_boundary(REPORT_BYTES));
     text

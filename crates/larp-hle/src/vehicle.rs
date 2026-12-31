@@ -69,7 +69,7 @@ const GLOBAL_COMP_REGISTRY: usize = 0x0abb_f3b0;
 const GLOBAL_COMP_REG_STRIDE: usize = 0x238;
 const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
 /// Vehicle ECS component table (`0x144db6340`) & tag manager (`0x1401a2a90`, `0x144efb330`):
-/// GTA VI checks `joaat("wheelchair")` (`0xb9c8d333`) in component `0x0d` (`+0x680` bitset)
+/// The game checks `joaat("wheelchair")` (`0xb9c8d333`) in component `0x0d` (`+0x680` bitset)
 /// 21 times in its own vehicle input dispatcher (`0x1412ae4e0`) to suppress driving controls.
 const VEH_COMP_STRIDE: usize = 0x0abb_dfe4;
 const VEH_COMP_MAP: usize = 0x0abb_dff0;
@@ -108,6 +108,14 @@ impl AutoCenterMode {
             0 => Self::Off,
             1 => Self::Auto,
             _ => Self::On,
+        }
+    }
+
+    pub(crate) const fn cycled(self) -> Self {
+        match self {
+            Self::Auto => Self::Off,
+            Self::Off => Self::On,
+            Self::On => Self::Auto,
         }
     }
 
@@ -179,35 +187,9 @@ fn should_bypass_auto_center() -> bool {
     should_bypass_auto_center_at(mode, LAST_MOUSE_MOVE_US.load(Ordering::Relaxed), now_us())
 }
 
-/// Updates the live vehicle camera auto-center mode (`F10 -> Controls`).
+/// Updates the live vehicle camera auto-center mode after a bindings change.
 pub fn set_auto_center_mode(mode: AutoCenterMode) {
     AUTO_CENTER_MODE.store(mode as u8, Ordering::Release);
-}
-
-/// Cycles vehicle camera auto-center mode live (`F8`: `auto -> off -> on -> auto`).
-pub fn cycle_auto_center() -> AutoCenterMode {
-    let mut cur = AUTO_CENTER_MODE.load(Ordering::Acquire);
-    let next = loop {
-        let next_mode = match AutoCenterMode::from_u8(cur) {
-            AutoCenterMode::Auto => AutoCenterMode::Off,
-            AutoCenterMode::Off => AutoCenterMode::On,
-            AutoCenterMode::On => AutoCenterMode::Auto,
-        };
-        match AUTO_CENTER_MODE.compare_exchange_weak(
-            cur,
-            next_mode as u8,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => break next_mode,
-            Err(observed) => cur = observed,
-        }
-    };
-    tracing::info!(
-        mode = next.as_str(),
-        "vehicle controls: camera auto-center cycled (F8)"
-    );
-    next
 }
 
 thread_local! {
@@ -235,36 +217,36 @@ pub fn set_keyboard_driving(on: bool) {
     }
 }
 
-/// Installs vehicle seat + auto-center support when MnK (`bindings.ini`) is on
-/// (or when `VehicleAutoCenter` is configured with `Enabled = 0`, issue #1751)
-/// and the image is build 1.0.2.1 (`blake3_hex`). Call before the title runs.
+/// Lets the seat be read when the image is build 1.0.2.1 (`blake3_hex`), and
+/// installs keyboard driving and auto-center where the settings ask for them
+/// (`mnk::vehicle_settings`). Call before the title runs.
 pub fn install_for(blake3_hex: &str, base: usize) {
-    let (keyboard_driving, auto_center) = match crate::modules::gameinput::mnk::vehicle_settings() {
-        Some(cfg) => (cfg.keyboard_driving, cfg.auto_center),
-        None => match crate::modules::gameinput::mnk::auto_center_setting_when_disabled() {
-            Some(mode) if mode != AutoCenterMode::On => (false, mode),
-            _ => return,
-        },
-    };
+    let cfg = crate::modules::gameinput::mnk::vehicle_settings();
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
-        tracing::warn!(
-            "vehicle controls: not for this build, keyboard driving and auto-center stay off"
-        );
+        if cfg.is_some() {
+            tracing::warn!(
+                "vehicle controls: not for this build, keyboard driving and auto-center stay off"
+            );
+        }
         return;
     }
-    // Always record `BASE` and install the auto-center hook so `KeyboardDriving`
-    // and `VehicleAutoCenter` toggle 100% live in F10 (and `VehicleAutoCenter = off`
-    // works even when `Enabled = 0` for controller players).
+    // With mouse and keyboard off too: a controller's choices for each seat
+    // (`gameinput::remap`) need the seat, which is only read, without a hook.
     BASE.store(base, Ordering::Release);
-    AUTO_CENTER_MODE.store(auto_center as u8, Ordering::Release);
-    if keyboard_driving {
+    let Some(cfg) = cfg else {
+        return;
+    };
+    // Always install the auto-center hook when `bindings.ini` is active so
+    // `KeyboardDriving` and `VehicleAutoCenter` toggle 100% live in F10.
+    AUTO_CENTER_MODE.store(cfg.auto_center as u8, Ordering::Release);
+    if cfg.keyboard_driving {
         KEYBOARD_DRIVING.store(true, Ordering::Relaxed);
         tracing::info!(
             "vehicle controls: keyboard driving on (W/S gas/brake, Space handbrake / boat jump, Q/E aircraft yaw, F5 on-foot toggle)"
         );
     }
     // SAFETY: image of build 1.0.2.1 before title threads start.
-    unsafe { install_auto_center(base, auto_center) };
+    unsafe { install_auto_center(base, cfg.auto_center) };
 }
 
 /// # Safety
@@ -335,19 +317,14 @@ fn auto_center_state(ac: u64, flag: u64) -> Option<(f32, f32)> {
     if !should_bypass_auto_center() || (flag & 0xff) != 0 || !ptr_ok(ac) || seat() == Seat::None {
         return None;
     }
-    // SAFETY: `ac + 0xd8` and `ac + 0xe0` hold pointers to the current heading and
-    // pitch floats (verified in `0x140b69900` `camFollowAutoCenter::Update`), each checked.
-    let (h, p) = unsafe {
-        let h_ptr = ((ac + 0xd8) as *const u64).read_unaligned();
-        let p_ptr = ((ac + 0xe0) as *const u64).read_unaligned();
-        if !ptr_ok(h_ptr) || !ptr_ok(p_ptr) {
-            return None;
-        }
-        (
-            (h_ptr as *const f32).read_unaligned(),
-            (p_ptr as *const f32).read_unaligned(),
-        )
-    };
+    let ac_addr = usize::try_from(ac).ok()?;
+    let h_ptr = crate::safe_read::<u64>(ac_addr.checked_add(0xd8)?)?;
+    let p_ptr = crate::safe_read::<u64>(ac_addr.checked_add(0xe0)?)?;
+    if !ptr_ok(h_ptr) || !ptr_ok(p_ptr) {
+        return None;
+    }
+    let h = crate::safe_read::<f32>(usize::try_from(h_ptr).ok()?)?;
+    let p = crate::safe_read::<f32>(usize::try_from(p_ptr).ok()?)?;
     (h.is_finite() && p.is_finite()).then_some((h, p))
 }
 
@@ -392,14 +369,14 @@ fn in_play(base: usize) -> bool {
     if crate::mouselook::map_active() {
         return false;
     }
-    // SAFETY: `.data` globals of build 1.0.2.1.
-    unsafe {
-        *((base + UI_FRONTEND_ACTIVE) as *const u8) == 0
-            && *((base + USER_PAUSE) as *const u8) == 0
-            && *((base + MENU_PAUSE) as *const u8) == 0
-            && *((base + SYS_PAUSE) as *const u8) == 0
-            && ((base + LOCAL_PLAYER) as *const u64).read_unaligned() != 0
-    }
+    base.checked_add(UI_FRONTEND_ACTIVE).and_then(crate::safe_read::<u8>) == Some(0)
+        && base.checked_add(USER_PAUSE).and_then(crate::safe_read::<u8>) == Some(0)
+        && base.checked_add(MENU_PAUSE).and_then(crate::safe_read::<u8>) == Some(0)
+        && base.checked_add(SYS_PAUSE).and_then(crate::safe_read::<u8>) == Some(0)
+        && base
+            .checked_add(LOCAL_PLAYER)
+            .and_then(crate::safe_read::<u64>)
+            .is_some_and(|player| player != 0)
 }
 
 /// Whether the supported title has a local player and gameplay input is active.
@@ -408,39 +385,119 @@ pub(crate) fn in_world() -> bool {
     base != 0 && in_play(base)
 }
 
+/// Who the player is, where the title says so: its model's name (`+0x174`)
+/// and its person's (`+0x110`) must agree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Character {
+    Jason,
+    Lucia,
+}
+
+/// Model info of the player's ped (`[ped + 0x20]`): joaat of the model's name,
+/// and of the person it is.
+const PED_MODEL_NAME_OFF: u64 = 0x174;
+const PED_PERSON_OFF: u64 = 0x110;
+const CHARACTERS: [(Character, u32, u32); 2] = [
+    (Character::Jason, 0x072b_3ff4, 0x257e_5bac), // "player_jason", "jason"
+    (Character::Lucia, 0xd058_819f, 0x2fe5_af54), // "player_lucia", "lucia"
+];
+
+/// The player's character; `None` with no player, out of play, another model,
+/// or anything that makes no sense.
+///
+/// # Safety
+/// `base` is 0 or the title's image of build 1.0.2.1.
+pub(crate) unsafe fn character(base: usize) -> Option<Character> {
+    if base == 0 || !in_play(base) {
+        return None;
+    }
+    let player = crate::safe_read::<u64>(base.checked_add(LOCAL_PLAYER)?)?;
+    if !ptr_ok(player) {
+        return None;
+    }
+    let player_addr = usize::try_from(player).ok()?;
+    if crate::safe_read::<u8>(player_addr.checked_add(0x30)?)? != ENTITY_TYPE_PED {
+        return None;
+    }
+    let model = crate::safe_read::<u64>(player_addr.checked_add(0x20)?)?;
+    if !ptr_ok(model) {
+        return None;
+    }
+    let model_addr = usize::try_from(model).ok()?;
+    let name = crate::safe_read::<u32>(model_addr.checked_add(PED_MODEL_NAME_OFF as usize)?)?;
+    let person = crate::safe_read::<u32>(model_addr.checked_add(PED_PERSON_OFF as usize)?)?;
+    CHARACTERS.iter().find(|c| (c.1, c.2) == (name, person)).map(|c| c.0)
+}
+
+/// The player's ped component that holds the wanted level, at `+0x5f2c`. The
+/// title keeps a copy of it at `0x147446558`, taken by `0x14088b687`. Both
+/// followed the stars from 0 to 5 in play tests; 6 was never seen.
+const WANTED_COMP: usize = 0x4a;
+const WANTED_LEVEL_OFF: u64 = 0x5f2c;
+const WANTED_COPY: usize = 0x0744_6558;
+/// The most stars the title shows.
+pub(crate) const WANTED_MAX: u32 = 6;
+
+/// The wanted level and the title's copy of it; `None` where they cannot be read.
+///
+/// # Safety
+/// `base` is 0 or the title's image of build 1.0.2.1.
+unsafe fn wanted_fields(base: usize) -> Option<(u32, u32)> {
+    if base == 0 || !in_play(base) {
+        return None;
+    }
+    let player = crate::safe_read::<u64>(base.checked_add(LOCAL_PLAYER)?)?;
+    if !ptr_ok(player) {
+        return None;
+    }
+    let player_addr = usize::try_from(player).ok()?;
+    if crate::safe_read::<u8>(player_addr.checked_add(0x30)?)? != ENTITY_TYPE_PED {
+        return None;
+    }
+    let handle = crate::safe_read::<u32>(player_addr.checked_add(0x9c)?)?;
+    if (handle & 0x003e_0000) != 0x0006_0000 {
+        return None;
+    }
+    let stride = crate::safe_read::<u32>(base.checked_add(PED_COMP_STRIDE)?)? as usize;
+    let map = crate::safe_read::<u64>(base.checked_add(PED_COMP_MAP)?)?;
+    let pools = crate::safe_read::<u64>(base.checked_add(PED_COMP_POOLS)?)?;
+    // SAFETY: `ecs_slot_with_size` reads strictly via `safe_read`.
+    let (comp, size) = unsafe {
+        ecs_slot_with_size((handle & INVALID_HANDLE_IDX) as usize, stride, map, pools, WANTED_COMP)?
+    };
+    if size < WANTED_LEVEL_OFF + 4 {
+        return None;
+    }
+    let comp_addr = usize::try_from(comp).ok()?;
+    let level = crate::safe_read::<u32>(comp_addr.checked_add(WANTED_LEVEL_OFF as usize)?)?;
+    let copy = crate::safe_read::<u32>(base.checked_add(WANTED_COPY)?)?;
+    Some((level, copy))
+}
+
+/// The stars, only when the level and the title's copy agree and lie in 0 to
+/// 6; `None` for anything else.
+pub(crate) fn wanted_stars_of(fields: Option<(u32, u32)>) -> Option<u8> {
+    let (level, copy) = fields?;
+    (level == copy && level <= WANTED_MAX).then_some(level as u8)
+}
+
+/// The player's wanted stars, as [`wanted_stars_of`] takes them.
+///
+/// # Safety
+/// `base` is 0 or the title's image of build 1.0.2.1.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) unsafe fn wanted_stars(base: usize) -> Option<u8> {
+    // SAFETY: the caller's promise.
+    wanted_stars_of(unsafe { wanted_fields(base) })
+}
+
 /// Where the local player sits (`None` on foot, out of play, or unhooked).
 pub fn seat() -> Seat {
     static LAST: AtomicU8 = AtomicU8::new(0);
     static LAST_WHEELCHAIR: AtomicBool = AtomicBool::new(false);
     let base = BASE.load(Ordering::Acquire);
-    let (seat, veh_type, wheelchair) = if base == 0 || !in_play(base) {
-        (Seat::None, None, false)
-    } else {
-        // SAFETY: build 1.0.2.1 local player & ECS state, pointer-checked at every step.
-        unsafe {
-            let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
-            if !ptr_ok(player) {
-                (Seat::None, None, false)
-            } else {
-                let handle = ((player + 0x9c) as *const u32).read_unaligned();
-                match vehicle_ped_is_in(base, player, handle) {
-                    None => (Seat::None, None, false),
-                    Some(veh) if is_driver_of(base, veh, player) => {
-                        let vt = vehicle_model_type(veh);
-                        // Wheelchairs keep the player in seat 0 while using on-foot
-                        // LT/RT aim & shoot controls (matching `0x144efb330`); report
-                        // `Passenger` so driving remaps stay off and auto-center holds.
-                        if vehicle_has_tag(base, veh, VEH_TAG_WHEELCHAIR) {
-                            (Seat::Passenger, vt, true)
-                        } else {
-                            (classify_driver_seat(vt, || vehicle_has_tag(base, veh, VEH_TAG_DRONE)), vt, false)
-                        }
-                    }
-                    Some(veh) => (Seat::Passenger, vehicle_model_type(veh), false),
-                }
-            }
-        }
-    };
+    // SAFETY: `BASE` is set only for the image of build 1.0.2.1.
+    let (seat, veh_type, wheelchair) = unsafe { seat_in(base) }.unwrap_or((Seat::None, None, false));
     let code = seat as u8;
     if LAST.swap(code, Ordering::Relaxed) != code {
         tracing::debug!(?seat, ?veh_type, wheelchair, "vehicle controls: seat changed");
@@ -457,6 +514,214 @@ pub fn seat() -> Seat {
     seat
 }
 
+/// Which pair of trigger settings counts now ([`trigger_place`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TriggerPlace {
+    /// On foot or a passenger (a wheelchair too): Aim and Shoot Trigger.
+    OnFoot,
+    /// The driver's seat of any vehicle: Brake and Gas Trigger.
+    Driving,
+    /// Out of play, or the seat cannot be read surely: Trigger Strength.
+    Unsure,
+}
+
+/// Where the player is for the triggers: the driver's seat of a car, bike,
+/// boat or aircraft, and flying a drone, is driving; a passenger's seat and a
+/// wheelchair are on foot, as the title's own L2 and R2 are there.
+///
+/// # Safety
+/// `base` is 0 or the title's image of build 1.0.2.1.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) unsafe fn trigger_place(base: usize) -> TriggerPlace {
+    if base == 0 || !in_play(base) {
+        return TriggerPlace::Unsure;
+    }
+    // SAFETY: the caller's.
+    match unsafe { seat_in(base) } {
+        Some((Seat::Driver | Seat::BoatDriver | Seat::AircraftPilot | Seat::DronePilot, ..)) => TriggerPlace::Driving,
+        Some((Seat::Passenger, ..)) => TriggerPlace::OnFoot,
+        // No vehicle found: on foot only if the vehicle data says so too.
+        // SAFETY: the caller's.
+        Some((Seat::None, ..)) => match unsafe { in_vehicle(base) } {
+            Ok(false) => TriggerPlace::OnFoot,
+            Ok(true) => TriggerPlace::Unsure,
+            Err(Unknown { check, values }) => {
+                /// The checks that were logged, by [`Check`].
+                static LOGGED: AtomicU8 = AtomicU8::new(0);
+                let bit = 1 << check as u8;
+                if LOGGED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                    tracing::warn!(
+                        "adaptive triggers: not sure whether the player is on foot, so Trigger strength counts meanwhile: {} ({})",
+                        check.text(),
+                        values.map(|(name, value)| format!("{name}={value:#x}")).join(" "),
+                    );
+                }
+                TriggerPlace::Unsure
+            }
+        },
+        None => TriggerPlace::Unsure,
+    }
+}
+
+/// What [`in_vehicle`] could not make sense of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Check {
+    Player,
+    Handle,
+    Tables,
+    Component,
+    AltComponent,
+    Vehicle,
+    AltVehicle,
+}
+
+impl Check {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Player => "the player is not a ped",
+            Self::Handle => "the player's handle is not a ped's",
+            Self::Tables => "the component tables cannot be read",
+            Self::Component => "the vehicle component cannot be read",
+            Self::AltComponent => "the second vehicle component cannot be read",
+            Self::Vehicle => "the vehicle component's vehicle is not one",
+            Self::AltVehicle => "the second vehicle component's vehicle is not one",
+        }
+    }
+}
+
+/// The check that failed and the values it read, for the log.
+#[derive(Debug)]
+struct Unknown {
+    check: Check,
+    values: [(&'static str, u64); 3],
+}
+
+/// Whether the local player is in a vehicle, from the same data as
+/// [`vehicle_ped_is_in`]; an error where that cannot be read or makes no sense.
+/// A component that says "in a vehicle" with an empty pointer is in none, as
+/// there.
+///
+/// # Safety
+/// `base` is the title's image of build 1.0.2.1.
+unsafe fn in_vehicle(base: usize) -> Result<bool, Unknown> {
+    let unknown = |check, values| Err(Unknown { check, values });
+    let player = base.checked_add(LOCAL_PLAYER).and_then(crate::safe_read::<u64>).unwrap_or(0);
+    let kind = |entity: u64| {
+        if ptr_ok(entity) {
+            usize::try_from(entity)
+                .ok()
+                .and_then(|addr| addr.checked_add(0x30))
+                .and_then(crate::safe_read::<u8>)
+                .unwrap_or(0)
+        } else {
+            0
+        }
+    };
+    if kind(player) != ENTITY_TYPE_PED {
+        return unknown(Check::Player, [("player", player), ("type", kind(player).into()), ("expected", ENTITY_TYPE_PED.into())]);
+    }
+    let Some(handle) = usize::try_from(player)
+        .ok()
+        .and_then(|addr| addr.checked_add(0x9c))
+        .and_then(crate::safe_read::<u32>)
+    else {
+        return unknown(Check::Player, [("player", player), ("type", 0), ("expected", ENTITY_TYPE_PED.into())]);
+    };
+    let ent_idx = (handle & INVALID_HANDLE_IDX) as usize;
+    if (handle & 0x003e_0000) != 0x0006_0000 || ent_idx >= 0x1_0000 {
+        return unknown(Check::Handle, [("handle", handle.into()), ("type", u64::from(handle >> 17 & 0x1f)), ("index", ent_idx as u64)]);
+    }
+    let stride = base.checked_add(PED_COMP_STRIDE).and_then(crate::safe_read::<u32>).unwrap_or(0) as usize;
+    let map = base.checked_add(PED_COMP_MAP).and_then(crate::safe_read::<u64>).unwrap_or(0);
+    let pools = base.checked_add(PED_COMP_POOLS).and_then(crate::safe_read::<u64>).unwrap_or(0);
+    if !(PED_COMP_VEHICLE + 1..=0x400).contains(&stride) || !ptr_ok_u16(map) || !ptr_ok(pools) {
+        return unknown(Check::Tables, [("stride", stride as u64), ("map", map), ("pools", pools)]);
+    }
+    // Each: the component, where it says so, the vehicle, and its checks. A
+    // vehicle in either counts, whatever the other says.
+    let mut answer = Ok(false);
+    for (comp_id, flag, bit, vehicle, readable, sensible) in [
+        (PED_COMP_VEHICLE, 0x10usize, PED_IN_VEHICLE_BIT as u8, 0x898usize, Check::Component, Check::Vehicle),
+        (PED_COMP_VEH_ALT, 0xdb2usize, 1u8, 0xda0usize, Check::AltComponent, Check::AltVehicle),
+    ] {
+        let Some(slot_addr) = usize::try_from(map)
+            .ok()
+            .and_then(|m| (ent_idx * stride + comp_id).checked_mul(2).and_then(|off| m.checked_add(off)))
+        else {
+            answer = answer.and(unknown(Check::Tables, [("stride", stride as u64), ("map", map), ("pools", pools)]));
+            continue;
+        };
+        let Some(slot) = crate::safe_read::<u16>(slot_addr) else {
+            answer = answer.and(unknown(Check::Tables, [("stride", stride as u64), ("map", map), ("pools", pools)]));
+            continue;
+        };
+        if slot == 0xffff {
+            continue; // a ped without the component
+        }
+        // SAFETY: `ped_comp` reads strictly via `safe_read`.
+        let Some(comp) = (unsafe { ped_comp(base, handle, comp_id) }) else {
+            let pool_addr = usize::try_from(pools).ok().and_then(|p| p.checked_add(comp_id * 16));
+            let start = pool_addr.and_then(crate::safe_read::<u64>).unwrap_or(0);
+            let size = pool_addr.and_then(|p| p.checked_add(8)).and_then(crate::safe_read::<u64>).unwrap_or(0);
+            answer = answer.and(unknown(readable, [("slot", slot.into()), ("pool", start), ("size", size)]));
+            continue;
+        };
+        let Ok(comp_addr) = usize::try_from(comp) else {
+            answer = answer.and(unknown(readable, [("slot", slot.into()), ("pool", comp), ("size", 0)]));
+            continue;
+        };
+        let (Some(flags), Some(veh)) = (
+            comp_addr.checked_add(flag).and_then(crate::safe_read::<u8>),
+            comp_addr.checked_add(vehicle).and_then(crate::safe_read::<u64>),
+        ) else {
+            answer = answer.and(unknown(readable, [("slot", slot.into()), ("pool", comp), ("size", 0)]));
+            continue;
+        };
+        if flags & bit == 0 || veh == 0 {
+            continue;
+        }
+        if kind(veh) == ENTITY_TYPE_VEHICLE {
+            return Ok(true);
+        }
+        answer = answer.and(unknown(sensible, [("flags", flags.into()), ("vehicle", veh), ("type", kind(veh).into())]));
+    }
+    answer
+}
+
+/// The seat, the vehicle's type and whether it is a wheelchair; `None` out of
+/// play.
+///
+/// # Safety
+/// `base` is 0 or the title's image of build 1.0.2.1.
+unsafe fn seat_in(base: usize) -> Option<(Seat, Option<u32>, bool)> {
+    if base == 0 || !in_play(base) {
+        return None;
+    }
+    let player = crate::safe_read::<u64>(base.checked_add(LOCAL_PLAYER)?)?;
+    if !ptr_ok(player) {
+        return None;
+    }
+    let handle = crate::safe_read::<u32>(usize::try_from(player).ok()?.checked_add(0x9c)?)?;
+    // SAFETY: all helper reads use `safe_read`.
+    unsafe {
+        Some(match vehicle_ped_is_in(base, player, handle) {
+            None => (Seat::None, None, false),
+            Some(veh) if is_driver_of(base, veh, player) => {
+                let vt = vehicle_model_type(veh);
+                // Wheelchairs keep the player in seat 0 while using on-foot
+                // LT/RT aim & shoot controls (matching `0x144efb330`); report
+                // `Passenger` so driving remaps stay off and auto-center holds.
+                if vehicle_has_tag(base, veh, VEH_TAG_WHEELCHAIR) {
+                    (Seat::Passenger, vt, true)
+                } else {
+                    (classify_driver_seat(vt, || vehicle_has_tag(base, veh, VEH_TAG_DRONE)), vt, false)
+                }
+            }
+            Some(veh) => (Seat::Passenger, vehicle_model_type(veh), false),
+        })
+    }
+}
+
 unsafe fn director_rendering(dir: u64, dominant: u64) -> bool {
     if !ptr_ok(dir) {
         return false;
@@ -464,35 +729,38 @@ unsafe fn director_rendering(dir: u64, dominant: u64) -> bool {
     if dir == dominant {
         return true;
     }
-    // SAFETY: pointer-checked `camBaseDirector*`.
-    unsafe {
-        let render_state = ((dir + CAM_DIR_RENDER_STATE_OFF) as *const u32).read_unaligned();
-        let paused = ((dir + CAM_DIR_PAUSED_OFF) as *const u8).read();
-        paused == 0 && render_state < 3
-    }
+    let Ok(addr) = usize::try_from(dir) else { return false };
+    let Some(render_state) = addr.checked_add(CAM_DIR_RENDER_STATE_OFF as usize).and_then(crate::safe_read::<u32>) else {
+        return false;
+    };
+    let Some(paused) = addr.checked_add(CAM_DIR_PAUSED_OFF as usize).and_then(crate::safe_read::<u8>) else {
+        return false;
+    };
+    paused == 0 && render_state < 3
 }
 
 unsafe fn cinematic_camera_active_in(base: usize) -> (bool, &'static str) {
-    // SAFETY: `.data` globals of build 1.0.2.1 (or test arena).
+    let read_u64 = |rva: usize| base.checked_add(rva).and_then(crate::safe_read::<u64>).unwrap_or(0);
+    let dominant = read_u64(CAM_DOMINANT_DIRECTOR);
+    let gameplay = read_u64(CAM_GAMEPLAY_DIRECTOR);
+    let cin_a = read_u64(CAM_CINEMATIC_DIRECTOR);
+    let cin_b = read_u64(CAM_CINEMATIC_ALT_DIRECTOR);
+    // SAFETY: `director_rendering` reads strictly via `safe_read`.
     unsafe {
-        let dominant = ((base + CAM_DOMINANT_DIRECTOR) as *const u64).read_unaligned();
-        let gameplay = ((base + CAM_GAMEPLAY_DIRECTOR) as *const u64).read_unaligned();
-        let cin_a = ((base + CAM_CINEMATIC_DIRECTOR) as *const u64).read_unaligned();
-        let cin_b = ((base + CAM_CINEMATIC_ALT_DIRECTOR) as *const u64).read_unaligned();
         if director_rendering(cin_a, dominant) {
             return (true, "cinematic_1470");
         }
         if director_rendering(cin_b, dominant) {
             return (true, "cinematic_1478");
         }
-        if ptr_ok(dominant) && ptr_ok(gameplay) && dominant != gameplay {
-            return (true, "non_gameplay");
-        }
-        (false, "gameplay")
     }
+    if ptr_ok(dominant) && ptr_ok(gameplay) && dominant != gameplay {
+        return (true, "non_gameplay");
+    }
+    (false, "gameplay")
 }
 
-/// Whether GTA VI's vehicle Cinematic Camera (`camCinematicDirector`) or a non-gameplay
+/// Whether the game's vehicle Cinematic Camera (`camCinematicDirector`) or a non-gameplay
 /// camera director is currently active.
 pub fn is_cinematic_camera_active() -> bool {
     static LAST: AtomicBool = AtomicBool::new(false);
@@ -516,13 +784,12 @@ pub fn is_true_cinematic_camera_active() -> bool {
     if base == 0 || !in_play(base) {
         return false;
     }
-    // SAFETY: `BASE` is set only for build 1.0.2.1; director globals lie in `.data`.
-    unsafe {
-        let dominant = ((base + CAM_DOMINANT_DIRECTOR) as *const u64).read_unaligned();
-        let cin_a = ((base + CAM_CINEMATIC_DIRECTOR) as *const u64).read_unaligned();
-        let cin_b = ((base + CAM_CINEMATIC_ALT_DIRECTOR) as *const u64).read_unaligned();
-        director_rendering(cin_a, dominant) || director_rendering(cin_b, dominant)
-    }
+    let read_u64 = |rva: usize| base.checked_add(rva).and_then(crate::safe_read::<u64>).unwrap_or(0);
+    let dominant = read_u64(CAM_DOMINANT_DIRECTOR);
+    let cin_a = read_u64(CAM_CINEMATIC_DIRECTOR);
+    let cin_b = read_u64(CAM_CINEMATIC_ALT_DIRECTOR);
+    // SAFETY: `director_rendering` reads strictly via `safe_read`.
+    unsafe { director_rendering(cin_a, dominant) || director_rendering(cin_b, dominant) }
 }
 
 unsafe fn ecs_slot_with_size(
@@ -541,22 +808,21 @@ unsafe fn ecs_slot_with_size(
     {
         return None;
     }
-    // SAFETY: pointer-checked tables, `comp_id < stride`.
-    unsafe {
-        let slot = (map as *const u16)
-            .add(ent_idx * stride + comp_id)
-            .read_unaligned();
-        if slot == 0xffff {
-            return None;
-        }
-        let pool_base = ((pools + (comp_id * 16) as u64) as *const u64).read_unaligned();
-        let elem_size = ((pools + (comp_id * 16 + 8) as u64) as *const u64).read_unaligned();
-        if !ptr_ok(pool_base) || !(1..=0x4_0000).contains(&elem_size) {
-            return None;
-        }
-        let comp = pool_base.checked_add(u64::from(slot).checked_mul(elem_size)?)?;
-        ptr_ok(comp).then_some((comp, elem_size))
+    let map_addr = usize::try_from(map).ok()?;
+    let slot_off = ent_idx.checked_mul(stride)?.checked_add(comp_id)?.checked_mul(2)?;
+    let slot = crate::safe_read::<u16>(map_addr.checked_add(slot_off)?)?;
+    if slot == 0xffff {
+        return None;
     }
+    let pools_addr = usize::try_from(pools).ok()?;
+    let entry_addr = pools_addr.checked_add(comp_id.checked_mul(16)?)?;
+    let pool_base = crate::safe_read::<u64>(entry_addr)?;
+    let elem_size = crate::safe_read::<u64>(entry_addr.checked_add(8)?)?;
+    if !ptr_ok(pool_base) || !(1..=0x4_0000).contains(&elem_size) {
+        return None;
+    }
+    let comp = pool_base.checked_add(u64::from(slot).checked_mul(elem_size)?)?;
+    ptr_ok(comp).then_some((comp, elem_size))
 }
 
 unsafe fn ecs_slot_ptr(
@@ -574,11 +840,11 @@ unsafe fn ped_comp(base: usize, ped_handle: u32, comp_id: usize) -> Option<u64> 
     if (ped_handle & 0x003e_0000) != 0x0006_0000 {
         return None;
     }
-    // SAFETY: `.data` globals of build 1.0.2.1.
+    let stride = crate::safe_read::<u32>(base.checked_add(PED_COMP_STRIDE)?)? as usize;
+    let map = crate::safe_read::<u64>(base.checked_add(PED_COMP_MAP)?)?;
+    let pools = crate::safe_read::<u64>(base.checked_add(PED_COMP_POOLS)?)?;
+    // SAFETY: `ecs_slot_ptr` reads strictly via `safe_read`.
     unsafe {
-        let stride = ((base + PED_COMP_STRIDE) as *const u32).read_unaligned() as usize;
-        let map = ((base + PED_COMP_MAP) as *const u64).read_unaligned();
-        let pools = ((base + PED_COMP_POOLS) as *const u64).read_unaligned();
         ecs_slot_ptr(
             (ped_handle & INVALID_HANDLE_IDX) as usize,
             stride,
@@ -594,61 +860,74 @@ unsafe fn ped_from_pool_ref(base: usize, ped_ref: u32) -> Option<u64> {
     if idx == INVALID_HANDLE_IDX {
         return None;
     }
-    // SAFETY: ped pool `.data` global, pointer-checked.
-    unsafe {
-        let mut pool = ((base + PED_POOL) as *const u64).read_unaligned();
-        if !ptr_ok(pool) {
-            pool = ((base + ENTITY_POOL_PED) as *const u64).read_unaligned();
-        }
-        if !ptr_ok(pool) {
-            return None;
-        }
-        let storage = (pool as *const u64).read_unaligned();
-        let elem_size = u64::from(((pool + 0x08) as *const u32).read_unaligned());
-        let flags_ptr = ((pool + 0x28) as *const u64).read_unaligned();
-        let occ_mask = ((pool + 0x30) as *const u32).read_unaligned();
-        if !ptr_ok(storage)
-            || !ptr_ok(flags_ptr)
-            || occ_mask == 0
-            || !(1..=0x4_0000).contains(&elem_size)
-        {
-            return None;
-        }
-        let flag = ((flags_ptr + u64::from(idx) * 4) as *const u32).read_unaligned();
-        if (flag & occ_mask) != occ_mask || (flag & 0x07fe_0000) != (ped_ref & 0xfffe_0000) {
-            return None;
-        }
-        let ped = storage.checked_add(u64::from(idx).checked_mul(elem_size)?)?;
-        (ptr_ok(ped) && ((ped + 0x30) as *const u8).read() == ENTITY_TYPE_PED).then_some(ped)
+    let mut pool = crate::safe_read::<u64>(base.checked_add(PED_POOL)?)?;
+    if !ptr_ok(pool) {
+        pool = crate::safe_read::<u64>(base.checked_add(ENTITY_POOL_PED)?)?;
     }
+    if !ptr_ok(pool) {
+        return None;
+    }
+    let pool_addr = usize::try_from(pool).ok()?;
+    let storage = crate::safe_read::<u64>(pool_addr)?;
+    let elem_size = u64::from(crate::safe_read::<u32>(pool_addr.checked_add(0x08)?)?);
+    let flags_ptr = crate::safe_read::<u64>(pool_addr.checked_add(0x28)?)?;
+    let occ_mask = crate::safe_read::<u32>(pool_addr.checked_add(0x30)?)?;
+    if !ptr_ok(storage)
+        || !ptr_ok(flags_ptr)
+        || occ_mask == 0
+        || !(1..=0x4_0000).contains(&elem_size)
+    {
+        return None;
+    }
+    let flag_addr = usize::try_from(flags_ptr.checked_add(u64::from(idx) * 4)?).ok()?;
+    let flag = crate::safe_read::<u32>(flag_addr)?;
+    if (flag & occ_mask) != occ_mask || (flag & 0x07fe_0000) != (ped_ref & 0xfffe_0000) {
+        return None;
+    }
+    let ped = storage.checked_add(u64::from(idx).checked_mul(elem_size)?)?;
+    let ped_addr = usize::try_from(ped).ok()?;
+    (ptr_ok(ped) && crate::safe_read::<u8>(ped_addr.checked_add(0x30)?)? == ENTITY_TYPE_PED)
+        .then_some(ped)
 }
 
 unsafe fn vehicle_ped_is_in(base: usize, player: u64, ped_handle: u32) -> Option<u64> {
-    // SAFETY: checked player ped and vehicle components.
-    unsafe {
-        if ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
-            return None;
-        }
-        if let Some(comp) = ped_comp(base, ped_handle, PED_COMP_VEHICLE) {
-            let flags = ((comp + 0x10) as *const u32).read_unaligned();
-            let veh = ((comp + 0x898) as *const u64).read_unaligned();
-            if flags & PED_IN_VEHICLE_BIT != 0
-                && ptr_ok(veh)
-                && ((veh + 0x30) as *const u8).read() == ENTITY_TYPE_VEHICLE
-            {
-                return Some(veh);
-            }
-        }
-        if let Some(comp) = ped_comp(base, ped_handle, PED_COMP_VEH_ALT)
-            && ((comp + 0xdb2) as *const u8).read() & 1 != 0
-        {
-            let veh = ((comp + 0xda0) as *const u64).read_unaligned();
-            if ptr_ok(veh) && ((veh + 0x30) as *const u8).read() == ENTITY_TYPE_VEHICLE {
-                return Some(veh);
-            }
-        }
-        None
+    let player_addr = usize::try_from(player).ok()?;
+    if crate::safe_read::<u8>(player_addr.checked_add(0x30)?)? != ENTITY_TYPE_PED {
+        return None;
     }
+    // SAFETY: `ped_comp` reads strictly via `safe_read`.
+    if let Some(comp) = unsafe { ped_comp(base, ped_handle, PED_COMP_VEHICLE) }
+        && let Ok(comp_addr) = usize::try_from(comp)
+        && let Some(flags) = comp_addr.checked_add(0x10).and_then(crate::safe_read::<u32>)
+        && let Some(veh) = comp_addr.checked_add(0x898).and_then(crate::safe_read::<u64>)
+        && flags & PED_IN_VEHICLE_BIT != 0
+        && ptr_ok(veh)
+        && usize::try_from(veh)
+            .ok()
+            .and_then(|v| v.checked_add(0x30))
+            .and_then(crate::safe_read::<u8>)
+            == Some(ENTITY_TYPE_VEHICLE)
+    {
+        return Some(veh);
+    }
+    // SAFETY: `ped_comp` reads strictly via `safe_read`.
+    if let Some(comp) = unsafe { ped_comp(base, ped_handle, PED_COMP_VEH_ALT) }
+        && let Ok(comp_addr) = usize::try_from(comp)
+        && comp_addr
+            .checked_add(0xdb2)
+            .and_then(crate::safe_read::<u8>)
+            .is_some_and(|v| v & 1 != 0)
+        && let Some(veh) = comp_addr.checked_add(0xda0).and_then(crate::safe_read::<u64>)
+        && ptr_ok(veh)
+        && usize::try_from(veh)
+            .ok()
+            .and_then(|v| v.checked_add(0x30))
+            .and_then(crate::safe_read::<u8>)
+            == Some(ENTITY_TYPE_VEHICLE)
+    {
+        return Some(veh);
+    }
+    None
 }
 
 unsafe fn veh_seat_comp(base: usize, veh_handle: u32) -> Option<u64> {
@@ -657,36 +936,46 @@ unsafe fn veh_seat_comp(base: usize, veh_handle: u32) -> Option<u64> {
     }
     let ent_idx = (veh_handle & INVALID_HANDLE_IDX) as usize;
     let type_idx = ((veh_handle >> 17) & 0x1f) as usize;
-    // SAFETY: component registry in `.data` (32 entries).
-    unsafe {
-        let reg = base + GLOBAL_COMP_REGISTRY + type_idx * GLOBAL_COMP_REG_STRIDE;
-        let stride = ((reg + 0x14) as *const u32).read_unaligned() as usize;
-        let comp_slot = ((reg + VEH_SEAT_COMP_SLOT_OFF) as *const u8).read() as usize;
-        if comp_slot == 0xff {
-            return None;
-        }
-        let map = ((reg + 0x20) as *const u64).read_unaligned();
-        let pools = ((reg + 0x30) as *const u64).read_unaligned();
-        ecs_slot_ptr(ent_idx, stride, map, pools, comp_slot)
+    let reg = base
+        .checked_add(GLOBAL_COMP_REGISTRY)?
+        .checked_add(type_idx.checked_mul(GLOBAL_COMP_REG_STRIDE)?)?;
+    let stride = crate::safe_read::<u32>(reg.checked_add(0x14)?)? as usize;
+    let comp_slot = crate::safe_read::<u8>(reg.checked_add(VEH_SEAT_COMP_SLOT_OFF)?)? as usize;
+    if comp_slot == 0xff {
+        return None;
     }
+    let map = crate::safe_read::<u64>(reg.checked_add(0x20)?)?;
+    let pools = crate::safe_read::<u64>(reg.checked_add(0x30)?)?;
+    // SAFETY: `ecs_slot_ptr` reads strictly via `safe_read`.
+    unsafe { ecs_slot_ptr(ent_idx, stride, map, pools, comp_slot) }
 }
 
 unsafe fn is_driver_of(base: usize, veh: u64, player: u64) -> bool {
-    // SAFETY: vehicle seat manager (`seat_comp + 0x40`) and driver ped.
-    unsafe {
-        let veh_handle = ((veh + 0x9c) as *const u32).read_unaligned();
-        let Some(seat_comp) = veh_seat_comp(base, veh_handle) else {
-            return false;
-        };
-        let seat_mgr = seat_comp + 0x40;
-        let driver_seat = (seat_mgr as *const u8).read() as usize;
-        if driver_seat > 0x0f {
-            return false;
-        }
-        let ped_ref =
-            ((seat_mgr + 0x44 + (driver_seat * 4) as u64) as *const u32).read_unaligned();
-        ped_from_pool_ref(base, ped_ref) == Some(player)
+    let Ok(veh_addr) = usize::try_from(veh) else { return false };
+    let Some(veh_handle) = veh_addr.checked_add(0x9c).and_then(crate::safe_read::<u32>) else {
+        return false;
+    };
+    // SAFETY: helper reads strictly via `safe_read`.
+    let Some(seat_comp) = (unsafe { veh_seat_comp(base, veh_handle) }) else {
+        return false;
+    };
+    let Some(seat_mgr) = usize::try_from(seat_comp).ok().and_then(|s| s.checked_add(0x40)) else {
+        return false;
+    };
+    let Some(driver_seat) = crate::safe_read::<u8>(seat_mgr).map(usize::from) else {
+        return false;
+    };
+    if driver_seat > 0x0f {
+        return false;
     }
+    let Some(ped_ref) = seat_mgr
+        .checked_add(0x44 + driver_seat * 4)
+        .and_then(crate::safe_read::<u32>)
+    else {
+        return false;
+    };
+    // SAFETY: `ped_from_pool_ref` reads strictly via `safe_read`.
+    unsafe { ped_from_pool_ref(base, ped_ref) == Some(player) }
 }
 
 fn classify_driver_seat(veh_type: Option<u32>, is_drone: impl FnOnce() -> bool) -> Seat {
@@ -704,47 +993,70 @@ unsafe fn veh_has_tag(base: usize, veh_handle: u32, tag_hash: u32) -> bool {
         return false;
     }
     let ent_idx = (veh_handle & INVALID_HANDLE_IDX) as usize;
-    // SAFETY: build 1.0.2.1 vehicle ECS component `0x0d` (`0x144db6340`) and tag
-    // bitset lookup (`0x1401a2a90` / `0x1432ebd00`), pointer- and bounds-checked.
-    unsafe {
-        let stride = ((base + VEH_COMP_STRIDE) as *const u32).read_unaligned() as usize;
-        let map = ((base + VEH_COMP_MAP) as *const u64).read_unaligned();
-        let pools = ((base + VEH_COMP_POOLS) as *const u64).read_unaligned();
-        let Some((comp, elem_size)) =
-            ecs_slot_with_size(ent_idx, stride, map, pools, VEH_COMP_TAGS)
-        else {
-            return false;
-        };
-        let mgr = ((base + VEH_TAG_MGR) as *const u64).read_unaligned();
-        if !ptr_ok(mgr) {
-            return false;
-        }
-        let table = ((mgr + 0x10) as *const u64).read_unaligned();
-        let limit = ((mgr + 0x3c) as *const i32).read_unaligned();
-        if !ptr_ok(table) || limit <= 0 {
-            return false;
-        }
-        let count = ((table + 0x14) as *const u32).read_unaligned();
-        let hashes = ((table + 0x18) as *const u64).read_unaligned();
-        if count == 0 || count > 8192 || !ptr_ok(hashes) {
-            return false;
-        }
-        let max_bits = (limit as u32).min(4096);
-        let Some(bit) = (0..count).find(|&i| {
-            ((hashes + u64::from(i) * 4) as *const u32).read_unaligned() == tag_hash
-        }) else {
-            return false;
-        };
-        if bit >= max_bits {
-            return false;
-        }
-        let word_off = VEH_TAGS_BITSET_OFF + u64::from(bit >> 5) * 4;
-        if word_off.checked_add(4).is_none_or(|end| end > elem_size) {
-            return false;
-        }
-        let word = ((comp + word_off) as *const u32).read_unaligned();
-        (word >> (bit & 31)) & 1 != 0
+    let Some(stride) = base.checked_add(VEH_COMP_STRIDE).and_then(crate::safe_read::<u32>).map(|v| v as usize) else {
+        return false;
+    };
+    let Some(map) = base.checked_add(VEH_COMP_MAP).and_then(crate::safe_read::<u64>) else {
+        return false;
+    };
+    let Some(pools) = base.checked_add(VEH_COMP_POOLS).and_then(crate::safe_read::<u64>) else {
+        return false;
+    };
+    // SAFETY: `ecs_slot_with_size` reads strictly via `safe_read`.
+    let Some((comp, elem_size)) = (unsafe { ecs_slot_with_size(ent_idx, stride, map, pools, VEH_COMP_TAGS) }) else {
+        return false;
+    };
+    let Some(mgr) = base.checked_add(VEH_TAG_MGR).and_then(crate::safe_read::<u64>) else {
+        return false;
+    };
+    if !ptr_ok(mgr) {
+        return false;
     }
+    let Ok(mgr_addr) = usize::try_from(mgr) else { return false };
+    let (Some(table), Some(limit)) = (
+        mgr_addr.checked_add(0x10).and_then(crate::safe_read::<u64>),
+        mgr_addr.checked_add(0x3c).and_then(crate::safe_read::<i32>),
+    ) else {
+        return false;
+    };
+    if !ptr_ok(table) || limit <= 0 {
+        return false;
+    }
+    let Ok(table_addr) = usize::try_from(table) else { return false };
+    let (Some(count), Some(hashes)) = (
+        table_addr.checked_add(0x14).and_then(crate::safe_read::<u32>),
+        table_addr.checked_add(0x18).and_then(crate::safe_read::<u64>),
+    ) else {
+        return false;
+    };
+    if count == 0 || count > 8192 || !ptr_ok(hashes) {
+        return false;
+    }
+    let Ok(hashes_addr) = usize::try_from(hashes) else { return false };
+    let max_bits = (limit as u32).min(4096);
+    let Some(bit) = (0..count).find(|&i| {
+        hashes_addr
+            .checked_add((i as usize) * 4)
+            .and_then(crate::safe_read::<u32>)
+            == Some(tag_hash)
+    }) else {
+        return false;
+    };
+    if bit >= max_bits {
+        return false;
+    }
+    let word_off = VEH_TAGS_BITSET_OFF + u64::from(bit >> 5) * 4;
+    if word_off.checked_add(4).is_none_or(|end| end > elem_size) {
+        return false;
+    }
+    let Some(word) = usize::try_from(comp)
+        .ok()
+        .and_then(|c| c.checked_add(word_off as usize))
+        .and_then(crate::safe_read::<u32>)
+    else {
+        return false;
+    };
+    (word >> (bit & 31)) & 1 != 0
 }
 
 unsafe fn vehicle_has_tag(base: usize, veh: u64, tag_hash: u32) -> bool {
@@ -752,11 +1064,15 @@ unsafe fn vehicle_has_tag(base: usize, veh: u64, tag_hash: u32) -> bool {
     if !ptr_ok(veh) {
         return false;
     }
-    // SAFETY: pointer-checked `CVehicle`; `+0x9c` is its ECS handle.
-    unsafe {
-        let veh_handle = ((veh + 0x9c) as *const u32).read_unaligned();
-        veh_has_tag(base, veh_handle, tag_hash)
-    }
+    let Some(veh_handle) = usize::try_from(veh)
+        .ok()
+        .and_then(|v| v.checked_add(0x9c))
+        .and_then(crate::safe_read::<u32>)
+    else {
+        return false;
+    };
+    // SAFETY: `veh_has_tag` reads strictly via `safe_read`.
+    unsafe { veh_has_tag(base, veh_handle, tag_hash) }
 }
 
 unsafe fn vehicle_model_type(veh: u64) -> Option<u32> {
@@ -764,21 +1080,22 @@ unsafe fn vehicle_model_type(veh: u64) -> Option<u32> {
     if !ptr_ok(veh) {
         return None;
     }
-    // SAFETY: pointer-checked `CVehicleModelInfo`.
-    unsafe {
-        let model_info = ((veh + 0x20) as *const u64).read_unaligned();
-        if !ptr_ok(model_info)
-            || ((model_info + 0x99) as *const u8).read() & MODEL_TYPE_MASK != MODEL_TYPE_VEHICLE
-        {
-            return None;
-        }
-        Some(((model_info + VEH_MODEL_TYPE_OFF) as *const u32).read_unaligned())
+    let model_info = crate::safe_read::<u64>(usize::try_from(veh).ok()?.checked_add(0x20)?)?;
+    if !ptr_ok(model_info) {
+        return None;
     }
+    let model_addr = usize::try_from(model_info).ok()?;
+    if crate::safe_read::<u8>(model_addr.checked_add(0x99)?)? & MODEL_TYPE_MASK != MODEL_TYPE_VEHICLE {
+        return None;
+    }
+    crate::safe_read::<u32>(model_addr.checked_add(VEH_MODEL_TYPE_OFF as usize)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modules::gameinput::mnk;
+    use std::fs;
 
     fn write_u64(buf: &mut [u8], off: usize, val: u64) {
         buf[off..off + 8].copy_from_slice(&val.to_ne_bytes());
@@ -803,6 +1120,77 @@ mod tests {
         assert_eq!(classify_driver_seat(Some(99), || unreachable!()), Seat::Driver);
     }
 
+    fn press_f8(hooked: bool) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN;
+        AC_HOOKED.store(hooked, Ordering::Release);
+        let _ = mnk::window_message(std::ptr::null_mut(), WM_KEYDOWN, 0x77, 0);
+    }
+
+    fn assert_auto_center(expected: AutoCenterMode) {
+        let live = AutoCenterMode::from_u8(AUTO_CENTER_MODE.load(Ordering::Acquire));
+        assert_eq!(live, expected);
+        assert_eq!(mnk::vehicle_auto_center_mode(), expected);
+        assert_eq!(should_bypass_auto_center(), expected == AutoCenterMode::Off);
+    }
+
+    #[test]
+    fn f8_keeps_the_camera_and_f10_in_sync_when_saving_fails() {
+        mnk::tests::with_hotkey_bindings(|ini| {
+            let saved = fs::read_to_string(&ini).unwrap();
+            let blocker = mnk::block_binding_save(&ini);
+            press_f8(true);
+            drop(blocker);
+            let mut permissions = fs::metadata(&ini).unwrap().permissions();
+            let original = permissions.clone();
+            permissions.set_readonly(true);
+            fs::set_permissions(&ini, permissions).unwrap();
+            press_f8(true);
+            fs::set_permissions(&ini, original).unwrap();
+            assert_auto_center(AutoCenterMode::Auto);
+            assert_eq!(fs::read_to_string(&ini).unwrap(), saved);
+
+            for (mode, setting) in [
+                (AutoCenterMode::Off, "VehicleAutoCenter = off"),
+                (AutoCenterMode::On, "VehicleAutoCenter = on"),
+                (AutoCenterMode::Auto, "VehicleAutoCenter = auto"),
+            ] {
+                press_f8(true);
+                assert_auto_center(mode);
+                let text = fs::read_to_string(&ini).unwrap();
+                assert!(
+                    text.lines().any(|line| line == setting),
+                    "missing {setting}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn f8_cycles_the_latest_valid_edit_before_the_watcher_runs() {
+        mnk::tests::with_hotkey_bindings(|ini| {
+            let edited = "MoveUp = S\nvehicle_auto_center = off\n";
+            fs::write(&ini, edited).unwrap();
+            assert_auto_center(AutoCenterMode::Auto);
+            // Without the camera hook, F8 is not VODKA's key.
+            press_f8(false);
+            assert_auto_center(AutoCenterMode::Auto);
+            assert_eq!(fs::read_to_string(&ini).unwrap(), edited);
+
+            press_f8(true);
+            assert_auto_center(AutoCenterMode::On);
+            assert_eq!(
+                fs::read_to_string(&ini).unwrap(),
+                "MoveUp = S\nVehicleAutoCenter = on\n"
+            );
+
+            let invalid = "MoveUp = S\nVehicleAutoCenter = invalid\n";
+            fs::write(&ini, invalid).unwrap();
+            press_f8(true);
+            assert_auto_center(AutoCenterMode::On);
+            assert_eq!(fs::read_to_string(ini).unwrap(), invalid);
+        });
+    }
+
     #[test]
     fn auto_center_mode_delays_for_1_5s_and_cycles() {
         assert!(!should_bypass_auto_center_at(AutoCenterMode::On, 100, 200));
@@ -818,10 +1206,9 @@ mod tests {
             1_000_000,
             2_500_000
         ));
-        AUTO_CENTER_MODE.store(AutoCenterMode::On as u8, Ordering::SeqCst);
-        assert_eq!(cycle_auto_center(), AutoCenterMode::Auto);
-        assert_eq!(cycle_auto_center(), AutoCenterMode::Off);
-        assert_eq!(cycle_auto_center(), AutoCenterMode::On);
+        assert_eq!(AutoCenterMode::On.cycled(), AutoCenterMode::Auto);
+        assert_eq!(AutoCenterMode::Auto.cycled(), AutoCenterMode::Off);
+        assert_eq!(AutoCenterMode::Off.cycled(), AutoCenterMode::On);
     }
 
     #[test]
@@ -895,6 +1282,248 @@ mod tests {
             write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, other_ptr);
             assert_eq!(cinematic_camera_active_in(base), (true, "non_gameplay"));
         }
+    }
+
+    #[test]
+    fn wanted_stars_count_only_when_level_and_copy_agree_within_six() {
+        for stars in 0..=6 {
+            assert_eq!(wanted_stars_of(Some((stars, stars))), Some(stars as u8));
+        }
+        for fields in [None, Some((7, 7)), Some((u32::MAX, u32::MAX)), Some((2, 3)), Some((0, 5)), Some((5, 0))] {
+            assert_eq!(wanted_stars_of(fields), None, "{fields:?}");
+        }
+        // SAFETY: no image: nothing is read.
+        assert_eq!(unsafe { wanted_stars(0) }, None);
+    }
+
+    #[test]
+    fn the_character_is_told_only_by_both_names() {
+        let mut arena = vec![0u8; MENU_PAUSE + 1];
+        let mut model = vec![0u32; 0x200 / 4];
+        let mut player = vec![0u64; 32];
+        player[6] = u64::from(ENTITY_TYPE_PED);
+        player[4] = model.as_ptr() as u64; // +0x20
+        let base = arena.as_ptr() as usize;
+        // SAFETY: every table is local to this test.
+        let read = |model: &mut Vec<u32>, names: (u32, u32)| unsafe {
+            (model[0x174 / 4], model[0x110 / 4]) = names;
+            character(base)
+        };
+        // SAFETY: as above.
+        assert_eq!(unsafe { character(0) }, None);
+        assert_eq!(read(&mut model, (0x072b_3ff4, 0x257e_5bac)), None, "no player");
+        write_u64(&mut arena, LOCAL_PLAYER, player.as_ptr() as u64);
+        assert_eq!(read(&mut model, (0x072b_3ff4, 0x257e_5bac)), Some(Character::Jason));
+        assert_eq!(read(&mut model, (0xd058_819f, 0x2fe5_af54)), Some(Character::Lucia));
+        // Out of play (paused / frontend): character must not be read.
+        arena[USER_PAUSE] = 1;
+        assert_eq!(read(&mut model, (0x072b_3ff4, 0x257e_5bac)), None, "paused");
+        arena[USER_PAUSE] = 0;
+        // Half of one and half of the other, or anyone else: nobody.
+        assert_eq!(read(&mut model, (0x072b_3ff4, 0x2fe5_af54)), None);
+        assert_eq!(read(&mut model, (0, 0)), None);
+        player[6] = u64::from(ENTITY_TYPE_VEHICLE);
+        assert_eq!(read(&mut model, (0x072b_3ff4, 0x257e_5bac)), None, "not a ped");
+        player[6] = u64::from(ENTITY_TYPE_PED);
+        player[4] = 0x20;
+        assert_eq!(read(&mut model, (0x072b_3ff4, 0x257e_5bac)), None, "no model");
+    }
+
+    #[test]
+    fn noaccess_title_pointers_return_none_without_faulting() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
+        };
+        // Reserve inaccessible pages that still satisfy `ptr_ok` (valid user VA, 4-byte aligned).
+        // SAFETY: reserves uncommitted address space solely to test `safe_read`.
+        let reserved = unsafe { VirtualAlloc(std::ptr::null(), 0x10000, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!reserved.is_null());
+        let bad = reserved as u64;
+        assert!(ptr_ok(bad), "reserved PAGE_NOACCESS address must pass ptr_ok");
+
+        let mut arena = vec![0u8; PED_COMP_POOLS + 16];
+        write_u64(&mut arena, LOCAL_PLAYER, bad);
+        write_u32(&mut arena, PED_COMP_STRIDE, 0x50);
+        write_u64(&mut arena, PED_COMP_MAP, bad);
+        write_u64(&mut arena, PED_COMP_POOLS, bad);
+        write_u64(&mut arena, CAM_CINEMATIC_DIRECTOR, bad);
+        write_u64(&mut arena, CAM_CINEMATIC_ALT_DIRECTOR, bad);
+        write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, 0);
+        let base = arena.as_ptr() as usize;
+
+        // SAFETY: `base` points to our local arena; `bad` points to PAGE_NOACCESS.
+        unsafe {
+            assert_eq!(character(base), None);
+            assert_eq!(wanted_fields(base), None);
+            assert_eq!(wanted_stars(base), None);
+            assert_eq!(seat_in(base), None);
+            assert_eq!(trigger_place(base), TriggerPlace::Unsure);
+            assert!(in_vehicle(base).is_err());
+            assert_eq!(ecs_slot_with_size(0, 0x50, bad, bad, PED_COMP_VEHICLE), None);
+            assert_eq!(cinematic_camera_active_in(base), (false, "gameplay"));
+            VirtualFree(reserved, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn the_seat_is_known_with_mouse_and_keyboard_off() {
+        // The image, the settings and the hooks are process-wide.
+        const CHILD: &str = "LARP_TEST_SEAT_WITHOUT_MNK";
+        if std::env::var_os(CHILD).is_none() {
+            let missing = std::env::temp_dir().join(format!("larp-no-bindings-{}.ini", std::process::id()));
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .env("LARP_MNK", "0")
+                .env("LARP_MNK_BINDINGS", missing)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        assert!(mnk::vehicle_settings().is_none());
+
+        // The player in a vehicle, not at its wheel.
+        let mut vehicle = vec![0u64; 32];
+        vehicle[6] = u64::from(ENTITY_TYPE_VEHICLE); // +0x30
+        let mut player = vec![0u64; 32];
+        player[6] = u64::from(ENTITY_TYPE_PED);
+        player[0x98 / 8] = u64::from(0x0006_0000u32) << 32; // +0x9c
+        let mut comp = vec![0u64; 0x200];
+        comp[0x10 / 8] = u64::from(PED_IN_VEHICLE_BIT);
+        comp[0x898 / 8] = vehicle.as_ptr() as u64;
+        let stride = PED_COMP_VEHICLE + 1;
+        let mut pools = vec![0u64; stride * 2];
+        pools[PED_COMP_VEHICLE * 2] = comp.as_ptr() as u64;
+        pools[PED_COMP_VEHICLE * 2 + 1] = 0x1000;
+        let mut comp_map = vec![0xffffu16; stride];
+        comp_map[PED_COMP_VEHICLE] = 0;
+        let mut arena = vec![0u8; PED_COMP_POOLS + 16];
+        write_u64(&mut arena, LOCAL_PLAYER, player.as_ptr() as u64);
+        write_u32(&mut arena, PED_COMP_STRIDE, stride as u32);
+        write_u64(&mut arena, PED_COMP_MAP, comp_map.as_ptr() as u64);
+        write_u64(&mut arena, PED_COMP_POOLS, pools.as_ptr() as u64);
+        let base = arena.as_ptr() as usize;
+
+        install_for("0123456789abcdef", base);
+        assert_eq!(BASE.load(Ordering::Acquire), 0, "another build is never read");
+        assert_eq!(seat(), Seat::None);
+        install_for(BUILD_1_0_2_1, base);
+        assert_eq!(seat(), Seat::Passenger);
+        // Nothing the settings turn off came with it.
+        assert!(!keyboard_driving());
+        assert!(!auto_center_hook_active());
+        assert_eq!(AC_AFTER.load(Ordering::Relaxed), 0, "no hook was tried");
+        BASE.store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn unreadable_vehicle_data_is_not_on_foot() {
+        let mut arena = vec![0u8; PED_COMP_POOLS + 16];
+        let base = arena.as_ptr() as usize;
+        let (stride, ent_idx) = (0x50usize, 3usize);
+        let at = ent_idx * stride;
+
+        let mut vehicle = vec![0u64; 32];
+        vehicle[6] = u64::from(ENTITY_TYPE_VEHICLE); // +0x30
+        let vehicle_ptr = vehicle.as_ptr() as u64;
+        let mut player = vec![0u64; 32];
+        player[6] = u64::from(ENTITY_TYPE_PED);
+        player[0x98 / 8] = u64::from(0x0006_0000u32 | ent_idx as u32) << 32; // +0x9c
+
+        // One element of each component.
+        let comps = [vec![0u64; 0x200], vec![0u64; 0x200]];
+        let mut pools = vec![0u64; stride * 2];
+        for (comp, id) in comps.iter().zip([PED_COMP_VEHICLE, PED_COMP_VEH_ALT]) {
+            pools[id * 2] = comp.as_ptr() as u64;
+            pools[id * 2 + 1] = 0x1000;
+        }
+        let mut comp_map = vec![0xffffu16; (ent_idx + 1) * stride];
+        let set = |comp: usize, offset: usize, value: u64| unsafe {
+            ((comps[comp].as_ptr() as usize + offset) as *mut u64).write_unaligned(value);
+        };
+
+        // Surely on foot: in play, in no vehicle, and in no seat.
+        // SAFETY: every table is local to this test.
+        let on_foot = |base: usize| unsafe {
+            base != 0 && in_play(base) && matches!(in_vehicle(base), Ok(false)) && matches!(seat_in(base), Some((Seat::None, ..)))
+        };
+        // SAFETY: as above.
+        let check = |arena: &[u8]| unsafe {
+            (on_foot(arena.as_ptr() as usize), in_vehicle(arena.as_ptr() as usize).map_err(|unknown| unknown.check))
+        };
+        let unknown = |check| (false, Err(check));
+        let on_foot_now = (true, Ok(false));
+        assert_eq!(base, arena.as_ptr() as usize);
+
+        // SAFETY: no player is out of play, before any vehicle data is read.
+        assert!(!on_foot(0) && !on_foot(base));
+        write_u64(&mut arena, LOCAL_PLAYER, player.as_ptr() as u64);
+        assert_eq!(check(&arena), unknown(Check::Tables), "no tables");
+        write_u32(&mut arena, PED_COMP_STRIDE, stride as u32);
+        write_u64(&mut arena, PED_COMP_MAP, comp_map.as_ptr() as u64);
+        assert_eq!(check(&arena), unknown(Check::Tables), "no pools");
+        write_u64(&mut arena, PED_COMP_POOLS, pools.as_ptr() as u64);
+        // Without the components, or with them and nothing set: on foot.
+        assert_eq!(check(&arena), on_foot_now);
+        comp_map[at + PED_COMP_VEHICLE] = 0;
+        comp_map[at + PED_COMP_VEH_ALT] = 0;
+        assert_eq!(check(&arena), on_foot_now);
+
+        // Either component says in a vehicle: with one, with none, and with
+        // something else.
+        let components = [(0, 0x10, 0x20, 0x898, Check::Vehicle), (1, 0xdb2, 1, 0xda0, Check::AltVehicle)];
+        for (comp, flag, value, at, nonsense) in components {
+            set(comp, flag, value);
+            assert_eq!(check(&arena), on_foot_now, "the flag with an empty pointer");
+            // Not aligned, no address, and a ped.
+            for bad in [vehicle_ptr + 1, 0x20, player.as_ptr() as u64] {
+                set(comp, at, bad);
+                assert_eq!(check(&arena), unknown(nonsense), "{bad:#x}");
+            }
+            set(comp, at, vehicle_ptr);
+            assert_eq!(check(&arena), (false, Ok(true)));
+            // What keyboard driving reads stays as it was.
+            assert!(unsafe { seat_in(base) }.is_some_and(|(seat, ..)| seat == Seat::Passenger));
+            set(comp, at, 0);
+            assert!(unsafe { seat_in(base) }.is_some_and(|(seat, ..)| seat == Seat::None));
+            set(comp, flag, 0);
+            assert_eq!(check(&arena), on_foot_now);
+        }
+        // A flag with nothing behind it does not hide the other's vehicle, nor
+        // does one with something else.
+        for (empty, other) in [(0, 1), (1, 0)] {
+            let [(_, flag, value, at, _), (_, flag2, value2, at2, _)] = [components[empty], components[other]];
+            set(empty, flag, value);
+            set(other, flag2, value2);
+            set(other, at2, vehicle_ptr);
+            for pointer in [0, 0x20] {
+                set(empty, at, pointer);
+                assert_eq!(check(&arena), (false, Ok(true)));
+            }
+            for (comp, offset) in [(empty, flag), (empty, at), (other, flag2), (other, at2)] {
+                set(comp, offset, 0);
+            }
+        }
+        assert_eq!(check(&arena), on_foot_now);
+
+        pools[PED_COMP_VEHICLE * 2 + 1] = 0;
+        assert_eq!(check(&arena), unknown(Check::Component), "a pool without a size");
+        pools[PED_COMP_VEHICLE * 2 + 1] = 0x1000;
+        for bad in [0, PED_COMP_VEHICLE as u32, 0x401] {
+            write_u32(&mut arena, PED_COMP_STRIDE, bad);
+            assert_eq!(check(&arena), unknown(Check::Tables), "stride {bad:#x}");
+        }
+        write_u32(&mut arena, PED_COMP_STRIDE, stride as u32);
+        player[0x98 / 8] = u64::from(0x0004_0000u32 | ent_idx as u32) << 32;
+        assert_eq!(check(&arena), unknown(Check::Handle), "a vehicle's handle");
+        player[6] = 0;
+        assert_eq!(check(&arena), unknown(Check::Player), "not a ped");
     }
 
     #[test]

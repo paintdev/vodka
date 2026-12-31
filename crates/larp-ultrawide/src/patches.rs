@@ -1,4 +1,4 @@
-//! The GTA VI v1.0.2.1 patches. Each group is one function returning (rva, expected bytes, new bytes) edits;
+//! The game build 1.0.2.1 patches. Each group is one function returning (rva, expected bytes, new bytes) edits;
 //! `patch_list` collects the groups the options ask for and checks every expected byte first (a different
 //! game build, or an exe that is already patched, changes nothing). To add a fix: write a group function,
 //! call it from `patch_list` under its option, add the key to options.rs.
@@ -8,7 +8,6 @@ use std::path::PathBuf;
 
 use crate::options::{DisableUpscaling, Options};
 use crate::sys::*;
-use crate::tiles;
 
 pub type Patch = (usize, Vec<u8>, Vec<u8>);
 type Read<'a> = &'a dyn Fn(usize, usize) -> Option<Vec<u8>>;
@@ -99,6 +98,7 @@ fn fov_cave(scale: f64, orig: &[u8]) -> Vec<u8> {
 const SETVP: usize = 0x13CBCA0;
 const SETVP_CALLER: usize = 0x13CBB37;
 const GENERIC_INIT_RET: usize = 0x40421B0; // at [rsp+0xb0] on SetViewport entry
+const CAVE_END: usize = 0x5F40FF0; // end of the zero-filled .text tail
 const MENU_CAVE: usize = 0x5F40B00;
 // shortcut: the sidebar is recognised by wrapper fields +0x70/+0x74 (stable over three runs); if an update changes
 // them the submenus simply stay unscaled. A dead root is read from freed heap, which the game's pools keep mapped.
@@ -142,7 +142,7 @@ fn menu_cave(w: u32, h: u32, s: f64, state: usize) -> Vec<u8> {
     }
     c.extend(hex("56574883ec68e9")); // the replaced entry: push rsi; push rdi; sub rsp, 0x68
     c.extend(rel(SETVP + 6, MENU_CAVE + c.len() + 4));
-    assert!(c.len() <= DEVICE_SLOT - MENU_CAVE, "past the end of the .text page tail");
+    assert!(c.len() <= CAVE_END - MENU_CAVE, "past the end of the .text page tail");
     c
 }
 
@@ -423,18 +423,6 @@ fn loading_art() -> Vec<Patch> {
     ]
 }
 
-/// Lighting past 4096 render px (tiles.rs), only for a render that wide: the game's D3D12XboxCreateDevice thunk jumps
-/// through a slot holding the mod's function instead of its import.
-const DEVICE_THUNK: usize = 0x5F3FD80;
-const DEVICE_SLOT: usize = 0x5F40FF0; // zero-filled .text tail, after MENU_CAVE
-
-fn lighting(o: &Options, native: bool, hook: u64) -> Vec<Patch> {
-    let Some((rx, _)) = o.res else { return vec![] };
-    if (if native { rx } else { rx * 2 / 3 }) <= 4096 { return vec![] }
-    let jmp = |to: usize| [hex("ff25"), rel(to, DEVICE_THUNK + 6).to_vec()].concat();
-    vec![(DEVICE_SLOT, vec![0; 8], hook.to_le_bytes().to_vec()), (DEVICE_THUNK, jmp(tiles::CREATE_DEVICE_IAT), jmp(DEVICE_SLOT))]
-}
-
 /// Patches that only exist in memory: the menu cave lives in the zero-filled tail of the last .text page,
 /// which is not in the exe file, and points at a static of this dll. `hud_at`: RVA of HUD_MEM fresh bytes for
 /// the HUD stubs (None = no HUD scaling).
@@ -479,7 +467,7 @@ fn memory_only(o: &Options, hud_at: Option<usize>, pages_at: Option<usize>) -> V
         entry = Some(MENU_CAVE);
     }
     if let (Some(k), Some(at)) = (hud_k(o), hud_at) {
-        let (code, mut sites) = hud_stubs(rx, ry, k, at);
+        let (code, mut sites) = hud_stubs(rx, ry, k, at, plane_requested(o));
         p.push((at, vec![0; code.len()], code));
         p.append(&mut sites);
     }
@@ -561,12 +549,49 @@ impl Asm {
     }
 }
 
+// The UI plane and the map must change coordinate systems together. The
+// actual budget is only known after the patcher has installed the stubs.
+// Reserve one byte beside the existing HUD switch, initially zero.
+const PLANE_FLAG: usize = 0x29;
+static PLANE: std::sync::OnceLock<&'static std::sync::atomic::AtomicU8> = std::sync::OnceLock::new();
+
+fn plane_supported(o: &Options) -> bool {
+    o.hosted && o.hud_scale.is_none()
+        && matches!((o.res, ui_size(o)),
+            (Some((2560, 1080)), Some((5120, 2160))) | (Some((3440, 1440)), Some((5160, 2160))))
+}
+
+fn plane_requested(o: &Options) -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    plane_supported(o) && *ASKED.get_or_init(|| {
+        std::env::var("LARP_UW_MAP").is_ok_and(|v| v.trim().eq_ignore_ascii_case("plane"))
+    })
+}
+
+/// Called once after the host has budgeted both back-buffer sets.
+/// No flag means the opt-in, scale or installed HUD hooks did not match.
+pub fn enable_ui_plane() -> bool {
+    let Some(flag) = PLANE.get() else { return false };
+    flag.store(1, std::sync::atomic::Ordering::Release);
+    true
+}
+
+impl Asm {
+    fn keep_ui_size(&mut self, plane: bool, target: &'static str) -> &mut Self {
+        if plane {
+            let flag = self.at + PLANE_FLAG;
+            self.cmp_b(flag, 1).j("0f84", target);
+        }
+        self.cmp_b(SETTINGS_APPLY, 0x41).j("0f84", target)
+    }
+}
+
 /// The HUD stub page at RVA `at`: (its bytes, the jumps into it). Page layout: 8 thread ids (threads inside a
 /// hud/minimap update), the scaled UI size (+0x20), the switch byte (+0x28, 0 unless changed live with
 /// notes/tools/vp.py), then code. Switch 0: every read of the UI size returns the scaled size; the game then sizes
 /// every movie's render target and viewport for it and draws it back over the screen. 1: everything native.
 /// 2: like 0, but only threads inside a hud/minimap update.
-fn hud_stubs(w: u32, h: u32, k: f64, at: usize) -> (Vec<u8>, Vec<Patch>) {
+fn hud_stubs(w: u32, h: u32, k: f64, at: usize, plane: bool) -> (Vec<u8>, Vec<Patch>) {
     let (tids, gs, off) = (at, at + 0x20, at + 0x28);
     let r = |v: f64| v.round() as u32;
     let mut a = Asm { at, c: vec![0; 0x20], labels: vec![], fix: vec![] };
@@ -584,7 +609,7 @@ fn hud_stubs(w: u32, h: u32, k: f64, at: usize) -> (Vec<u8>, Vec<Patch>) {
     let pair = |x: u32, y: u32| (x as f32).to_bits() as u64 | ((y as f32).to_bits() as u64) << 32;
     a.l("upd").b("4c8b91a0000000").b("49bb").c.extend(pair(w, h).to_le_bytes());
     a.cmp0(SERIES_S_UI).j("0f84", "upd_chk")
-        .cmp_b(SETTINGS_APPLY, 0x41).j("0f84", "upd_hash")
+        .keep_ui_size(plane, "upd_hash")
         .b("49bb").c.extend(pair(3840, 2160).to_le_bytes());
     a.l("upd_chk").b("4d39da").j("0f85", "upd_hash") // mov r10, [rcx+0xa0]; cmp r10, r11; jne
         .b("4c8b91c0000000").b("4d85d2").j("0f84", "upd_hash").b("49bb").c.extend((sw as u64 | (sh as u64) << 32).to_le_bytes());
@@ -634,7 +659,7 @@ fn hud_stubs(w: u32, h: u32, k: f64, at: usize) -> (Vec<u8>, Vec<Patch>) {
         j.resize(n, 0x90);
         p.push((site, ins, j));
     }
-    pause_map(&mut a, &mut p, (w, h), (r(w as f64 * k), r(h as f64 * k)));
+    pause_map(&mut a, &mut p, (w, h), (r(w as f64 * k), r(h as f64 * k)), plane);
     p.extend(HUD_DEPTH.map(|(at, old)| (at, hex(old), vec![0x90; 6])));
     a.resolve();
     assert!(a.c.len() <= HUD_MEM);
@@ -690,7 +715,7 @@ const MAP_CAM_SIZE: [(usize, &str, &str); 5] = [
     (0x22C76D2, "488b80449a0100", "488b8000ac0100"),     // visible area 0x22c76a0: unprojects (0, 0) and (w, h)
 ];
 
-fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32, u32)) {
+fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32, u32), plane: bool) {
     let pair = |x: u32, y: u32| (x as f32).to_bits() as u64 | ((y as f32).to_bits() as u64) << 32;
     let mut hook = |a: &mut Asm, (site, bytes): (usize, &str)| {
         let mut j = vec![0xe9];
@@ -710,7 +735,7 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
         a.b("4839c8").j("0f85", done) // cmp rax, rcx; jne done
             .cmp0(SERIES_S_UI).j("0f85", sx)
             .b("48b8").c.extend(pair(w, h).to_le_bytes());
-        a.j("e9", set).l(sx).cmp_b(SETTINGS_APPLY, 0x41).j("0f84", done)
+        a.j("e9", set).l(sx).keep_ui_size(plane, done)
             .b("48b8").c.extend(pair(3840, 2160).to_le_bytes());
         a.l(set).b(if x == 0 { "c4e3f922c000" } else { "c4e3c922f000" }).l(done).b("59589d").b("e9").to(site.0 + site.1.len() / 2);
     }
@@ -723,7 +748,7 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
     // Camera px = stage px + offset, times (w/sw, h/sh) on Series X; on Series S keep UI px unless CNF forced 3840x2160.
     a.b("c5fb1006").j("c5f85905", "map_s").j("c5f85805", "map_o").b("9c").cmp0(SERIES_S_UI).j("0f85", "draw_s")
         .j("c5f85905", "map_f").j("e9", "draw_done")
-        .l("draw_s").cmp_b(SETTINGS_APPLY, 0x41).j("0f84", "draw_done").j("c5f85905", "map_fs")
+        .l("draw_s").keep_ui_size(plane, "draw_done").j("c5f85905", "map_fs")
         .l("draw_done").b("9d").b("488d542440c5f82902").b("e9").to(CURSOR_DRAW.0 + 13);
     const READ_S: [(&str, &str); 5] = [
         ("rd_s0", "rd_d0"), ("rd_s1", "rd_d1"), ("rd_s2", "rd_d2"), ("rd_s3", "rd_d3"), ("rd_s4", "rd_d4"),
@@ -735,7 +760,7 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
             let mul = if x == 0 { "c5f85905" } else { "c5c85935" };
             a.b("9c").cmp0(SERIES_S_UI).j("0f85", READ_S[i].0)
                 .j(mul, "map_f").j("e9", READ_S[i].1)
-                .l(READ_S[i].0).cmp_b(SETTINGS_APPLY, 0x41).j("0f84", READ_S[i].1).j(mul, "map_fs")
+                .l(READ_S[i].0).keep_ui_size(plane, READ_S[i].1).j(mul, "map_fs")
                 .l(READ_S[i].1).b("9d");
         }
         a.b("e9").to(site + 8);
@@ -749,7 +774,7 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
     a.b("4d39da").j("0f85", "mw_done") // cmp r10, r11; jne done
         .b("48ba").c.extend(pair(w, h).to_le_bytes());
     a.cmp0(SERIES_S_UI).j("0f84", "mw_set")
-        .cmp_b(SETTINGS_APPLY, 0x41).j("0f84", "mw_done")
+        .keep_ui_size(plane, "mw_done")
         .b("48ba").c.extend(pair(3840, 2160).to_le_bytes());
     a.l("mw_set");
     for (off, next) in [("28990100", "mw_n1"), ("80990100", "mw_done")] {
@@ -1052,6 +1077,8 @@ pub fn restore_exe() {
 unsafe extern "system" {
     fn VirtualQuery(a: *const c_void, i: *mut Mbi, n: usize) -> usize;
     fn ReadProcessMemory(p: *mut c_void, a: *const c_void, b: *mut c_void, n: usize, read: *mut usize) -> i32;
+    fn GetCurrentProcess() -> *mut c_void;
+    fn FlushInstructionCache(h: *mut c_void, a: *const c_void, n: usize) -> i32;
 }
 /// Copies n bytes, or None if any page is unreadable. Unlike a plain read it cannot fault: the host
 /// (Dar***) maps and reprotects memory on other threads, so a page checked readable can be gone a moment later.
@@ -1120,6 +1147,136 @@ impl Gate {
 /// The gate of this process's patcher.
 pub(crate) static GATE: Gate = Gate::new();
 
+/// Whether patching was armed by `start_at` or `prepare_at`.
+static ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Deferred options held by `prepare_at` until the host calls
+/// [`apply_and_settle`] synchronously on the mapped title image (avoiding any
+/// `VirtualProtect` TOCTOU race with `larp_loader::load` and `run.rs` hooks).
+static PENDING: std::sync::Mutex<Option<Options>> = std::sync::Mutex::new(None);
+
+pub(crate) fn arm() {
+    ARMED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn is_armed() -> bool {
+    ARMED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn set_pending(o: Options) {
+    arm();
+    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(o);
+}
+
+pub(crate) fn take_pending() -> Option<Options> {
+    PENDING.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// Writes every `(rva, _, new)` entry onto `base`, restoring each region's
+/// original page protection and flushing the CPU instruction cache.
+///
+/// # Safety
+/// `base + at` for every entry in `list` must be mapped, and no other thread
+/// may be executing or concurrently reprotecting those pages.
+unsafe fn write_patches(base: usize, list: &[Patch]) {
+    let process = unsafe { GetCurrentProcess() };
+    for (at, _, new) in list {
+        let (to, mut old) = (base.wrapping_add(*at), 0u32);
+        unsafe {
+            VirtualProtect(to as *mut c_void, new.len(), 0x40, &mut old);
+            std::ptr::copy_nonoverlapping(new.as_ptr(), to as *mut u8, new.len());
+            VirtualProtect(to as *mut c_void, new.len(), old, &mut old);
+            FlushInstructionCache(process, to as *const c_void, new.len());
+        }
+    }
+}
+
+/// Synchronously applies ultrawide patches to the mapped title image at `base`
+/// on the caller's thread (after `larp_loader::load` and host hooks have
+/// finished touching `.text`/`.rdata`, and before `spawn_main`). Returns `true`
+/// if the patches were written.
+pub(crate) fn apply_to_image(base: usize, o: &Options) -> bool {
+    if GATE.closed() {
+        eprintln!("uw: the host went on without the patches; none made");
+        return false;
+    }
+    if base == 0 || !peek(base, 2).is_some_and(|b| b == b"MZ") {
+        eprintln!("uw: game image not found at {base:#x}; no ultrawide patches");
+        return false;
+    }
+    let read = |rva: usize, n: usize| -> Option<Vec<u8>> { peek(base.wrapping_add(rva), n) };
+    let Some(id) = image_id(&read).filter(|id| id.1 >= GAME_MIN_SIZE) else {
+        eprintln!("uw: image at {base:#x} is not the supported game image; no ultrawide patches");
+        return false;
+    };
+    if !(is_game_image(id, &read) && version_ok(o, id)) {
+        return false;
+    }
+    let hud_mem = if hud_k(o).is_some() && read(SETVP, 6) == Some(hex("56574883ec68")) {
+        let m = alloc_near(base, &read, HUD_MEM);
+        if m.is_none() {
+            eprintln!("uw: no memory near the game for the HUD scale");
+        }
+        m
+    } else {
+        None
+    };
+    let hud_at = hud_mem.map(|m| m.wrapping_sub(base));
+    // VODKA (`hosted`) grows the page pool itself.
+    let pages_mem = if !o.hosted && pool_px(o).is_some() && read(0x1d488b1, 5) == Some(hex("be602c0000")) {
+        let m = alloc_near(base, &read, PAGES_MEM);
+        if m.is_none() {
+            eprintln!("uw: no memory near the game for the page pool");
+        }
+        m
+    } else {
+        None
+    };
+    let pages_at = pages_mem.map(|m| m.wrapping_sub(base));
+    let extra = memory_only(o, hud_at, pages_at);
+    let extra_bad = differing(&extra, &read);
+    let plane = hud_at.filter(|_| extra_bad.is_empty() && plane_requested(o));
+    let list = patch_list(o, &read).map(|mut l| {
+        if extra_bad.is_empty() {
+            l.extend(extra);
+        } else {
+            eprintln!("uw: game code differs at {}; HUD scale, menu and page pool patches left out", offsets(&extra_bad));
+        }
+        l
+    });
+    match list {
+        Ok(list) => {
+            if o.disable_upscaling == DisableUpscaling::Full && list.iter().any(|(at, _, _)| *at == 0x007e_9421 || *at == 0x028e_f69a) {
+                eprintln!("uw: disable_upscaling = full: disabled active FSR_4K/upscaler patch in memory");
+            }
+            if !GATE.begin() {
+                eprintln!("uw: the host went on without the patches; none made");
+                return false;
+            }
+            // SAFETY: caller guarantees `base` is the mapped title image and no
+            // concurrent code patching or title thread execution is active.
+            unsafe { write_patches(base, &list) };
+            if let Some(at) = plane {
+                // SAFETY: alloc_near owns this writable page for the process
+                // lifetime. The patch list just initialized its header.
+                let ptr = (base.wrapping_add(at) + PLANE_FLAG) as *mut u8;
+                let _ = PLANE.set(unsafe { std::sync::atomic::AtomicU8::from_ptr(ptr) });
+            }
+            GATE.finish();
+            eprintln!("uw: patched the game in memory at {base:#x} ({} patches)", list.len());
+            true
+        }
+        Err(bad) => {
+            if bad.is_empty() {
+                eprintln!("uw: game image not found in memory; no ultrawide patches");
+            } else {
+                eprintln!("uw: game code differs at {}; no ultrawide patches", offsets(&bad));
+            }
+            false
+        }
+    }
+}
+
 pub fn memory_patcher(o: Options) {
     let start = std::time::Instant::now();
     // VODKA: built into vodka.exe, whose own image is large enough to look like a candidate; skip it.
@@ -1165,11 +1322,9 @@ pub fn memory_patcher(o: Options) {
                     if pages_mem.is_none() { eprintln!("uw: no memory near the game for the page pool"); }
                 }
                 let pages_at = pages_mem.filter(|h| h.0 == base).map(|h| h.1.wrapping_sub(base));
-                // native: disable_upscaling, or the game's render scale is 1.0 already (a fork's VICTORY_RENDER_SCALE=1)
-                let native = o.disable_upscaling != DisableUpscaling::Off || full_render_scale(&read).is_some_and(|p| p.is_empty());
-                let mut extra = memory_only(&o, hud_at, pages_at);
-                extra.extend(lighting(&o, native, tiles::create_device as *const () as u64));
+                let extra = memory_only(&o, hud_at, pages_at);
                 let extra_bad = differing(&extra, &read);
+                let plane = hud_at.filter(|_| extra_bad.is_empty() && plane_requested(&o));
                 let list = patch_list(&o, &read).map(|mut l| {
                     if extra_bad.is_empty() { l.extend(extra) } else { eprintln!("uw: game code differs at {}; HUD scale, menu and page pool patches left out", offsets(&extra_bad)) }
                     l
@@ -1184,14 +1339,13 @@ pub fn memory_patcher(o: Options) {
                         eprintln!("uw: the host went on without the patches; none made");
                         return;
                     }
-                    tiles::GAME.store(base, std::sync::atomic::Ordering::Relaxed);
-                    for (at, _, new) in &list {
-                        let (to, mut old) = (base.wrapping_add(*at), 0u32);
-                        unsafe {
-                            VirtualProtect(to as *mut c_void, new.len(), 0x40, &mut old);
-                            std::ptr::copy_nonoverlapping(new.as_ptr(), to as *mut u8, new.len());
-                            VirtualProtect(to as *mut c_void, new.len(), old, &mut old);
-                        }
+                    unsafe { write_patches(base, &list) };
+                    if let Some(at) = plane {
+                        // SAFETY: alloc_near owns this writable page for the process
+                        // lifetime. The patch list just initialized its header.
+                        // Only the generated byte comparisons read this flag.
+                        let ptr = (base.wrapping_add(at) + PLANE_FLAG) as *mut u8;
+                        let _ = PLANE.set(unsafe { std::sync::atomic::AtomicU8::from_ptr(ptr) });
                     }
                     GATE.finish();
                     eprintln!("uw: patched the game in memory at {base:#x} ({} patches)", list.len());
@@ -1302,7 +1456,7 @@ mod tests {
         };
         for block in [base - 0x10000, base - 0x4000 * 0x10000, base + super::BUILDS[0].1 as usize + 0x3000] {
             let at = block.wrapping_sub(base);
-            let (code, sites) = super::hud_stubs(w, h, k, at);
+            let (code, sites) = super::hud_stubs(w, h, k, at, false);
             let mut stubs = 0;
             for (site, old, new) in sites.iter().filter(|s| super::HUD_SITES.iter().any(|h| h.0 == s.0)) {
                 let stub = dest(*site, new, 1);
@@ -1386,14 +1540,6 @@ mod tests {
     }
 
     #[test]
-    fn lighting_is_only_hooked_past_4096_render_px() {
-        let n = |w, native| super::lighting(&crate::options::Options { res: Some((w, 1440)), ..Default::default() }, native, 1).len();
-        assert_eq!((n(4096, true), n(4097, true), n(5120, false), n(6144, false), n(7680, false)), (0, 2, 0, 0, 2));
-        let p = super::lighting(&crate::options::Options { res: Some((5120, 1440)), ..Default::default() }, true, 1);
-        assert_eq!(p[1].1, super::hex("ff25923e8500"), "the thunk as the game has it");
-    }
-
-    #[test]
     fn fit_cave_hooks_the_design_getter() {
         let c = super::fit_cave();
         // ends in jmp to the getter the replaced call went to, and the replaced bytes are the game's
@@ -1416,9 +1562,51 @@ mod tests {
     }
 
     #[test]
+    fn only_hosted_default_scale_outputs_with_verified_ui_budgets_allow_the_plane() {
+        let mut options = super::Options { hosted: true, ..Default::default() };
+        for res in [(2560, 1080), (3440, 1440)] {
+            options.res = Some(res);
+            assert!(super::plane_supported(&options));
+            options.hud_scale = Some(0.8);
+            assert!(!super::plane_supported(&options));
+            options.hud_scale = None;
+            options.hosted = false;
+            assert!(!super::plane_supported(&options));
+            options.hosted = true;
+        }
+        for res in [(1920, 1080), (3840, 2160), (5120, 1440)] {
+            options.res = Some(res);
+            assert!(!super::plane_supported(&options));
+        }
+    }
+
+    #[test]
+    fn map_and_cursor_keep_the_stock_fallback_until_the_budget_is_approved() {
+        let at = 0xB100000usize;
+        let checks = |code: &[u8], addr: usize, value: u8| {
+            code.windows(7).enumerate().filter(|(i, b)| {
+                b.starts_with(&[0x80, 0x3d]) && b[6] == value
+                    && (at + *i + 7).wrapping_add_signed(i32::from_le_bytes(b[2..6].try_into().unwrap()) as isize) == addr
+            }).count()
+        };
+        for (w, h, k) in [(3440, 1440, 1.5), (2560, 1080, 2.0)] {
+            let (stock, old) = super::hud_stubs(w, h, k, at, false);
+            let (plane, sites) = super::hud_stubs(w, h, k, at, true);
+            assert_eq!(plane[super::PLANE_FLAG], 0);
+            assert_eq!(sites.len(), old.len());
+            assert!(sites.iter().zip(&old).all(|(a, b)| a.0 == b.0 && a.1 == b.1 && a.2.len() == b.2.len()));
+            // HUD update, camera, overlays, cursor draw, four reads and map window.
+            assert_eq!(checks(&stock, at + super::PLANE_FLAG, 1), 0);
+            assert_eq!(checks(&plane, at + super::PLANE_FLAG, 1), 9);
+            assert_eq!(checks(&stock, super::SETTINGS_APPLY, 0x41), 9);
+            assert_eq!(checks(&plane, super::SETTINGS_APPLY, 0x41), 9);
+        }
+    }
+
+    #[test]
     fn hud_stubs_dump() {
         let at = 0xB100000;
-        let (c, p) = super::hud_stubs(3440, 1440, 1.5, at);
+        let (c, p) = super::hud_stubs(3440, 1440, 1.5, at, false);
         assert_eq!(p.len(), 78 + super::MAP_CAM_SIZE.len() + super::HUD_DEPTH.len());
         assert_eq!(&c[0x20..0x28], &[0x28, 0x14, 0, 0, 0x70, 0x08, 0, 0]); // 5160 x 2160
         let cam = |a: &usize| super::MAP_CAM_SIZE.iter().any(|m| m.0 == *a) || super::HUD_DEPTH.iter().any(|d| d.0 == *a); // in-place edits, not hooks
@@ -1558,6 +1746,67 @@ mod pool_tests {
         assert!(!hosted.iter().any(|p| capacity(p.0)), "{:x?}", hosted.iter().map(|p| p.0).collect::<Vec<_>>());
         // The resolution and aspect patches are still made.
         assert!(hosted.iter().any(|p| p.0 == 0x224352b) && hosted.iter().any(|p| p.0 == super::FALLBACK));
+    }
+
+    #[test]
+    fn deferred_prepare_does_not_race_early_patching_and_flushes_code_pages() {
+        use std::ffi::c_void;
+        use std::sync::atomic::Ordering;
+        use super::{Mbi, Options, VirtualQuery, write_patches};
+        use crate::sys::{VirtualAlloc, VirtualProtect};
+
+        const MEM_COMMIT_RESERVE: u32 = 0x3000;
+        const PAGE_EXECUTE_READ: u32 = 0x20;
+        const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+
+        // Allocate an executable page simulating `.text` being patched by
+        // `tls::redirect` and `run.rs` hooks while ultrawide is prepared.
+        let page = unsafe { VirtualAlloc(std::ptr::null_mut(), 0x1000, MEM_COMMIT_RESERVE, PAGE_EXECUTE_READWRITE) };
+        assert!(!page.is_null());
+        let base = page as usize;
+        // Fill with `mov eax, 1; ret` (b8 01 00 00 00 c3).
+        let init = [0xb8u8, 0x01, 0x00, 0x00, 0x00, 0xc3];
+        unsafe {
+            std::ptr::copy_nonoverlapping(init.as_ptr(), page.cast::<u8>(), init.len());
+            let mut old = 0u32;
+            assert_ne!(VirtualProtect(page, 0x1000, PAGE_EXECUTE_READ, &mut old), 0);
+        }
+
+        // Preparing ultrawide options holds patching in `PENDING` instead of
+        // spawning a concurrent 1 ms `VirtualProtect` loop.
+        let opts = Options { res: Some((3440, 1440)), hosted: true, ..Default::default() };
+        super::set_pending(opts);
+        assert!(super::is_armed());
+
+        // Simulate heavy early `tls::redirect` + `run.rs` hook writes on the
+        // page while ultrawide stays queued — must never race or fault.
+        for iter in 0..64u8 {
+            let mut old = 0u32;
+            unsafe {
+                assert_ne!(VirtualProtect(page, 0x1000, PAGE_EXECUTE_READWRITE, &mut old), 0);
+                assert_eq!(old, PAGE_EXECUTE_READ);
+                *(page.cast::<u8>().add(0x40)) = iter;
+                assert_ne!(VirtualProtect(page, 0x1000, old, &mut old), 0);
+            }
+        }
+        // Pending options remain unconsumed until the host explicitly applies.
+        let taken = super::take_pending();
+        assert!(taken.is_some());
+        assert!(super::take_pending().is_none());
+
+        // Synchronous `write_patches` writes code, restores PAGE_EXECUTE_READ,
+        // and flushes the instruction cache so executing the patched function
+        // immediately observes the new immediate (42).
+        let patch = vec![(0usize, init.to_vec(), vec![0xb8, 42, 0x00, 0x00, 0x00, 0xc3])];
+        unsafe { write_patches(base, &patch) };
+        let mut mbi = Mbi { base: 0, alloc: 0, ap: 0, _p1: 0, size: 0, state: 0, protect: 0, ty: 0, _p2: 0 };
+        assert_ne!(unsafe { VirtualQuery(page as *const c_void, &mut mbi, size_of::<Mbi>()) }, 0);
+        assert_eq!(mbi.protect, PAGE_EXECUTE_READ);
+        let f: extern "C" fn() -> u32 = unsafe { std::mem::transmute(base) };
+        assert_eq!(f(), 42);
+
+        // Reset global ARMED flag for test isolation.
+        super::ARMED.store(false, Ordering::Release);
     }
 }
 

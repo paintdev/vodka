@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::core::Interface;
 
 /// The presenter serializes creation and resize. Publish one result for
-/// the title, F10 and compositors (`VGLALALA/vodka-rdna`, GPL-3.0-or-later).
+/// the title, F10 and compositors.
 const PENDING: u8 = 0;
 const NOT_TEN_BIT: u8 = 1;
 const REFUSED: u8 = 2;
@@ -57,10 +57,9 @@ pub fn hdr_active() -> bool {
 }
 
 /// The title uses this answer to choose its picture format. Allow HDR before
-/// the first 10-bit picture, including during an 8-bit startup screen, and
-/// fall back to SDR (`None`) once HDR10 swap chain setup has been refused.
+/// the first 10-bit picture, including during an 8-bit startup screen.
 pub fn title_display_info() -> Option<[f32; 3]> {
-    let info = display_query().ok()?;
+    let info = display_info()?;
     title_info(info, SWAP_CHAIN.load(Ordering::Relaxed))
 }
 
@@ -69,7 +68,7 @@ fn title_info(info: [f32; 3], state: u8) -> Option<[f32; 3]> {
 }
 
 /// Remember a refusal across the resulting SDR pictures. A new 10-bit
-/// chain always negotiates against display_query, even after a refusal.
+/// chain always negotiates against display_info, even after a refusal.
 fn chain_after(before: u8, display: bool, ten_bit: bool, ok: bool) -> u8 {
     match (display, ten_bit, ok) {
         (false, ..) => PENDING,
@@ -119,7 +118,7 @@ fn status_text(active: bool, why: Option<NoHdr10>, paper_white: f32) -> String {
             "Windows HDR was off at startup. Restart after turning it on.".into()
         }
         Some(NoHdr10::NotTenBit) => "The current picture is not 10-bit (running SDR).".into(),
-        Some(NoHdr10::Refused) => "The swap chain refused HDR10 (running SDR).".into(),
+        Some(NoHdr10::Refused) => "The swap chain refused HDR10 (running SDR). Restart to try again.".into(),
     }
 }
 
@@ -204,7 +203,9 @@ pub(crate) fn pq_word([r, g, b]: [u8; 3], white: f32) -> u32 {
     cr | cg << 10 | cb << 20 | 3 << 30
 }
 
-/// The display to go by: the first output (of any card) in HDR, else the first.
+/// The display to go by: the one the game opens on ([`crate::windowplace::target`]),
+/// in HDR or not; if that is not known, the first output (of any card) in HDR,
+/// else the first.
 fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
     let mut all = Vec::new();
     // SAFETY: DXGI calls on interfaces we own.
@@ -218,12 +219,29 @@ fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
             }
         }
     }
-    let picked = pick_output(&all, |d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)?;
+    let target = crate::windowplace::target().map(|t| t.device);
+    let picked = pick_output(&all, target.as_deref(), device, |d| {
+        d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+    })?;
     Some(all[picked])
 }
 
-fn pick_output<T>(all: &[T], hdr: impl Fn(&T) -> bool) -> Option<usize> {
-    all.iter().position(hdr).or((!all.is_empty()).then_some(0))
+/// An output's GDI name.
+fn device(d: &DXGI_OUTPUT_DESC1) -> String {
+    let end = d.DeviceName.iter().position(|&c| c == 0).unwrap_or(d.DeviceName.len());
+    String::from_utf16_lossy(&d.DeviceName[..end])
+}
+
+fn pick_output<T>(
+    all: &[T],
+    target: Option<&str>,
+    device: impl Fn(&T) -> String,
+    hdr: impl Fn(&T) -> bool,
+) -> Option<usize> {
+    target
+        .and_then(|name| all.iter().position(|d| device(d).eq_ignore_ascii_case(name)))
+        .or_else(|| all.iter().position(hdr))
+        .or((!all.is_empty()).then_some(0))
 }
 
 fn metadata([min, max, max_full]: [f32; 3]) -> DXGI_HDR_METADATA_HDR10 {
@@ -242,13 +260,12 @@ fn metadata([min, max, max_full]: [f32; 3]) -> DXGI_HDR_METADATA_HDR10 {
 }
 
 /// Host display HDR luminance `[min, max, max_full_frame]` in nits when
-/// HDR10 is opted in, the Windows display is in HDR mode, and swap chain
-/// HDR10 negotiation has not been refused (telling the title SDR on failure).
+/// HDR10 is opted in and the Windows display is in HDR mode.
 pub fn display_info() -> Option<[f32; 3]> {
-    title_display_info()
+    display_query().ok()
 }
 
-/// Raw DXGI HDR display query, or why HDR10 is unavailable.
+/// [`display_info`], or why there is none.
 fn display_query() -> Result<[f32; 3], NoHdr10> {
     static INFO: OnceLock<Result<[f32; 3], NoHdr10>> = OnceLock::new();
     *INFO.get_or_init(|| {
@@ -304,7 +321,7 @@ fn display_query() -> Result<[f32; 3], NoHdr10> {
 /// Configures the swap chain color space for HDR10 when HDR10 is active
 /// and the back buffer is 10-bit (`DXGI_FORMAT_R10G10B10A2_UNORM`).
 pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
-    let display = display_query().ok();
+    let display = display_info();
     let ten_bit = format == DXGI_FORMAT_R10G10B10A2_UNORM;
     let want_hdr = display.is_some() && ten_bit;
     let cs = if want_hdr {
@@ -312,7 +329,10 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
     } else {
         DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
     };
-    let ok = unsafe { swap_chain.SetColorSpace1(cs) }.is_ok();
+    // The title draws SDR for the rest of the run after a refusal, so one
+    // passing failure must not decide it.
+    let set = || unsafe { swap_chain.SetColorSpace1(cs) }.is_ok();
+    let ok = set() || (want_hdr && set());
     let before = SWAP_CHAIN.load(Ordering::Relaxed);
     SWAP_CHAIN.store(chain_after(before, display.is_some(), ten_bit, ok), Ordering::Relaxed);
     if want_hdr {
@@ -413,9 +433,32 @@ mod tests {
 
     #[test]
     fn an_hdr_display_is_picked_before_the_first() {
-        assert_eq!(pick_output(&[false, true, true], |&h| h), Some(1));
-        assert_eq!(pick_output(&[false, false], |&h| h), Some(0));
-        assert_eq!(pick_output::<bool>(&[], |&h| h), None);
+        let pick = |all: &[bool]| pick_output(all, None, |_| String::new(), |&h| h);
+        assert_eq!(pick(&[false, true, true]), Some(1));
+        assert_eq!(pick(&[false, false]), Some(0));
+        assert_eq!(pick(&[]), None);
+    }
+
+    #[test]
+    fn the_games_display_is_picked_in_hdr_or_not() {
+        let output = |name: &str, space| {
+            let mut d = DXGI_OUTPUT_DESC1 { ColorSpace: space, ..Default::default() };
+            for (to, from) in d.DeviceName.iter_mut().zip(name.encode_utf16()) {
+                *to = from;
+            }
+            d
+        };
+        let hdr = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        let all = [
+            output(r"\\.\DISPLAY1", Default::default()),
+            output(r"\\.\DISPLAY2", hdr),
+            output(r"\\.\DISPLAY3", Default::default()),
+        ];
+        let pick = |target| pick_output(&all, target, device, |d| d.ColorSpace == hdr);
+        assert_eq!(pick(Some(r"\\.\display3")), Some(2));
+        assert_eq!(pick(Some(r"\\.\DISPLAY2")), Some(1));
+        assert_eq!(pick(Some(r"\\.\DISPLAY9")), Some(1));
+        assert_eq!(pick(None), Some(1));
     }
 
     #[test]

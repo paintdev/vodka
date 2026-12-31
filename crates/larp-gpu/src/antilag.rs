@@ -1,46 +1,76 @@
-//! AMD Anti-Lag 2: the Radeon driver holds the title's update thread at the
-//! start of a game tick until the card can take the frame that tick makes,
-//! so the frame's input is read as late as it can be. AMD's counterpart of
-//! Reflex ([`crate::reflex`]), and called at the same places:
+//! AMD Radeon Anti-Lag 2 (the F10 menu's option, or `LARP_ANTI_LAG=1`; off
+//! by default): asks the AMD driver (`amdxc64.dll`,
+//! `AmdExtD3DCreateInterface`) to pace each frame's game tick right before
+//! the title reads input.
 //!
-//! - [`tick`] just before the game tick reads the pads (`reflex::tick_begin`):
-//!   the driver's delay.
-//! - [`end_of_frame`] where the title presents (`reflex::present_prepare`),
-//!   after the frame's work is submitted: a frame generation marker.
-//! - [`frame_type`] before each of the layer's presents
-//!   (`crate::host`, `crate::dlssfg`): whether the picture is a generated one.
+//! Ported from larpcity's `crates/larp-gpu/src/antilag.rs` (and in turn
+//! `eikkapine/jaxe` snapshot `amd` `09023980`, via RedHex `9ef8e0d3`).
 //!
-//! Ported from `VGLALALA/vodka-rdna` `crates/larp-gpu/src/antilag.rs`
-//! (GPL-3.0-or-later). The interface is the driver's own (`amdxc64.dll`'s
-//! `AmdExtD3DCreateInterface`, `IAmdExtAntiLagApi`), as AMD's Anti-Lag 2 SDK
-//! (`ffx_antilag2_dx12.h`, MIT, GPUOpen-LibrariesAndSDKs/AntiLag2-SDK) uses
-//! it; the structures and numbers below are that header's. Only on an AMD
-//! host, and asked for by `LARP_ANTI_LAG` (default on; `0`/`off`/`false`/`no`
-//! disables) or [`set`]: what is asked is given to the driver at the next tick.
+//! The SDK asks for its `Update` immediately before the application reads
+//! the frame's input, which for this title is the start of a game tick on
+//! its update thread (`apps/larp` `hooks::ingame_ticking`, before
+//! `reflex::tick_begin`). The submit thread runs the frame a tick or two
+//! after the update that read the input, so a call there would pace the
+//! wrong frame; the update thread is where Reflex sleeps for the same
+//! reason ([`crate::reflex`]). Outside the game (menus, the loading screen)
+//! no tick runs and the driver is not called: the last mode it was given
+//! stands until the next tick.
+//!
+//! - Off by default: nothing is looked for, loaded or called until the
+//!   option is asked for ([`set`], from the settings at start or from the
+//!   menu while the title runs). The ask reaches the driver at the next
+//!   game tick; turning it off gives the driver `MODE_OFF` at that tick,
+//!   once, and then nothing more (the interface stays, unused).
+//! - Automatically off while frame generation runs (Anti-Lag 2 and
+//!   generated frames both pace the queue): the driver is told off once as
+//!   soon as [`crate::dlssfg`] or Streamline's DLSS-G generates, and on
+//!   again once it stops.
+//! - A silent no-op, logged once, when the AMD driver extension is
+//!   unavailable: a card of another make (`amdxc64.dll` not loaded) or a
+//!   driver that does not export `AmdExtD3DCreateInterface`/refuses the
+//!   interface. The tick path then costs one atomically-loaded flag.
+//!
+//! Windows only; on other targets the module is empty (the caller is the
+//! Windows-only title hook in `apps/larp`).
+
+#![cfg(windows)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use windows::Win32::Foundation::HMODULE;
-use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-use windows::core::{GUID, HRESULT, Interface, s};
+use windows::Win32::Foundation::{S_FALSE, S_OK};
+use windows::core::{GUID, HRESULT, Interface};
 
-/// `IAmdExtAntiLagApi`'s IID.
+/// `IAmdExtAntiLagApi` (`44085fbe-e839-40c5-bf38-0ebc5ab4d0a6`).
 const IID_ANTI_LAG: GUID = GUID::from_u128(0x44085fbe_e839_40c5_bf38_0ebc5ab4d0a6);
 
-/// `APIData_v1`: the mode (1 on, 2 off) and a frame rate limit (0 none).
+/// SDK `APIData_v1`: 32 bytes.
 #[repr(C)]
 struct ApiDataV1 {
     size: u32,
     version: u32,
+    /// [`MODE_ON`] or [`MODE_OFF`].
     mode: u32,
     control: *const u8,
     control_len: u32,
     max_fps: u32,
 }
+const _: () = {
+    assert!(std::mem::size_of::<ApiDataV1>() == 32);
+    assert!(std::mem::offset_of!(ApiDataV1, size) == 0);
+    assert!(std::mem::offset_of!(ApiDataV1, version) == 4);
+    assert!(std::mem::offset_of!(ApiDataV1, mode) == 8);
+    assert!(std::mem::offset_of!(ApiDataV1, control) == 16);
+    assert!(std::mem::offset_of!(ApiDataV1, control_len) == 24);
+    assert!(std::mem::offset_of!(ApiDataV1, max_fps) == 28);
+};
 
-/// `APIData_v2`: the frame generation markers.
+/// The SDK's modes (`ffx_antilag2_dx12.h`: 0 quiet, 1 on, 2 off).
+const MODE_ON: u32 = 1;
+const MODE_OFF: u32 = 2;
+
+/// SDK `APIData_v2`: the frame generation markers, 176 bytes.
 #[repr(C)]
 struct ApiDataV2 {
     size: u32,
@@ -49,252 +79,277 @@ struct ApiDataV2 {
     frame: u64,
     reserved: [u64; 19],
 }
-
-const _: () = assert!(size_of::<ApiDataV1>() == 32 && size_of::<ApiDataV2>() == 176);
+const _: () = {
+    assert!(std::mem::size_of::<ApiDataV2>() == 176);
+    assert!(std::mem::offset_of!(ApiDataV2, size) == 0);
+    assert!(std::mem::offset_of!(ApiDataV2, version) == 4);
+    assert!(std::mem::offset_of!(ApiDataV2, flags) == 8);
+    assert!(std::mem::offset_of!(ApiDataV2, frame) == 16);
+};
 
 /// `APIData_v2::Flags` bits.
 const SIGNAL_FG_FRAME_TYPE: u32 = 1 << 2;
 const IS_INTERPOLATED_FRAME: u32 = 1 << 3;
 const SIGNAL_END_OF_FRAME: u32 = 1 << 5;
 
-/// The interface's vtable: IUnknown's three, then `UpdateAntiLagState`.
-#[repr(C)]
-struct Vtbl {
-    query_interface: usize,
-    add_ref: usize,
-    release: unsafe extern "system" fn(*mut c_void) -> u32,
-    update: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+impl ApiDataV1 {
+    fn mode(mode: u32) -> ApiDataV1 {
+        ApiDataV1 { size: 32, version: 1, mode, control: std::ptr::null(), control_len: 0, max_fps: 0 }
+    }
 }
 
-/// The driver's interface (kept for the process: the host device is too).
+impl ApiDataV2 {
+    fn marker(flags: u32) -> ApiDataV2 {
+        ApiDataV2 { size: std::mem::size_of::<ApiDataV2>() as u32, version: 2, flags, frame: 0, reserved: [0; 19] }
+    }
+}
+
+/// `IUnknown` + `Update`.
+#[repr(C)]
+struct Vtbl {
+    _query: usize,
+    _add_ref: usize,
+    release: unsafe extern "system" fn(this: *mut c_void) -> u32,
+    update: unsafe extern "system" fn(this: *mut c_void, data: *mut c_void) -> HRESULT,
+}
+
 struct Api(*mut c_void);
-// SAFETY: a driver COM object the SDK calls from the update, render and
-// present threads alike.
+// SAFETY: driver interface is invoked serially at tick_start(), matching SDK rules.
 unsafe impl Send for Api {}
+// SAFETY: shared through the OnceLock; every call on it (`update`) is made
+// with GIVING held, so no two overlap.
 unsafe impl Sync for Api {}
 
 impl Api {
-    fn update(&self, data: *mut c_void) -> HRESULT {
-        // SAFETY: a live IAmdExtAntiLagApi and a structure of the version it
-        // names, or null (the delay).
+    /// `UpdateAntiLagState` takes settings to change state or null to pace the frame.
+    fn update(&self, data: Option<&mut ApiDataV1>) -> HRESULT {
+        let ptr = data.map_or(std::ptr::null_mut(), std::ptr::from_mut);
+        // SAFETY: AmdExtD3DCreateInterface returned a live interface with this
+        // vtable. The SDK accepts null or a writable record valid through the call.
         unsafe {
             let vtbl = *(self.0 as *const *const Vtbl);
-            ((*vtbl).update)(self.0, data)
+            ((*vtbl).update)(self.0, ptr.cast())
+        }
+    }
+
+    /// Sends an `APIData_v2` frame generation marker through the same entry point.
+    fn mark(&self, flags: u32) -> HRESULT {
+        let mut data = ApiDataV2::marker(flags);
+        // SAFETY: as `update`, with a v2 record the SDK header defines.
+        unsafe {
+            let vtbl = *(self.0 as *const *const Vtbl);
+            ((*vtbl).update)(self.0, (&mut data as *mut ApiDataV2).cast())
         }
     }
 }
 
-static API: OnceLock<Result<Api, String>> = OnceLock::new();
-/// Asked for (`0` off, `1` on, `UNSET` reads `LARP_ANTI_LAG` default on),
-/// given to the driver (`NONE` before the first), and whether the driver took it.
-const UNSET: u8 = 2;
-static WANTED: AtomicU8 = AtomicU8::new(UNSET);
-static GIVEN: AtomicU8 = AtomicU8::new(NONE);
-static ACTIVE: AtomicBool = AtomicBool::new(false);
-const NONE: u8 = u8::MAX;
-
-static DELAYS: AtomicU64 = AtomicU64::new(0);
-static DELAYED_US: AtomicU64 = AtomicU64::new(0);
-static LONGEST_US: AtomicU64 = AtomicU64::new(0);
-static REFUSED: AtomicU64 = AtomicU64::new(0);
-
-fn parse_env(raw: Option<&str>) -> bool {
-    !matches!(
-        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("0" | "off" | "false" | "no")
-    )
-}
-
-fn env_default() -> u8 {
-    static DEFAULT: OnceLock<u8> = OnceLock::new();
-    *DEFAULT.get_or_init(|| u8::from(parse_env(std::env::var("LARP_ANTI_LAG").ok().as_deref())))
-}
-
-fn wanted_setting() -> u8 {
-    match WANTED.load(Relaxed) {
-        UNSET => env_default(),
-        v => v,
+impl Drop for Api {
+    fn drop(&mut self) {
+        // SAFETY: `Api` owns the one reference AmdExtD3DCreateInterface handed
+        // out and releases it exactly once.
+        unsafe {
+            let vtbl = *(self.0 as *const *const Vtbl);
+            ((*vtbl).release)(self.0);
+        }
     }
 }
 
-/// Asks for Anti-Lag 2 on or off, from any thread at any time.
-pub fn set(on: bool) {
-    WANTED.store(u8::from(on), Relaxed);
+/// What the layer's settings ask for: off until they give a value (the
+/// file, `LARP_ANTI_LAG`, or the F10 menu, through `larp_hle::settings`).
+static WANTED: AtomicBool = AtomicBool::new(false);
+/// The last mode the driver accepted, or [`NONE`] until the first success.
+static GIVEN: AtomicU32 = AtomicU32::new(NONE);
+/// The ask the driver was last given [`GIVEN`] for: whether the layer was
+/// asked for Anti-Lag 2 at that call, which tells a change of the option
+/// from one of frame generation in the log.
+static ASKED: AtomicBool = AtomicBool::new(false);
+const NONE: u32 = u32::MAX;
+/// Serializes the driver's calls (the SDK's are not to overlap).
+static GIVING: Mutex<()> = Mutex::new(());
+/// Consecutive `MODE_ON` refusals tolerated before stopping retries until
+/// Anti-Lag 2 is toggled off and back on.
+const MAX_ENABLE_REFUSALS: u32 = 3;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RefusalState {
+    /// Incremented on [`set`] transitions so a late refusal from an in-flight
+    /// driver call cannot overwrite a newer user toggle.
+    epoch: u64,
+    count: u32,
+    last_hr: Option<HRESULT>,
 }
 
-/// For the settings menu: how it stands now.
+impl RefusalState {
+    fn reset(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.count = 0;
+        self.last_hr = None;
+    }
+
+    fn clear_refusals(&mut self) {
+        self.count = 0;
+        self.last_hr = None;
+    }
+
+    fn record(&mut self, hr: HRESULT) -> bool {
+        let was_capped = self.is_capped();
+        self.count = self.count.saturating_add(1).min(MAX_ENABLE_REFUSALS);
+        self.last_hr = Some(hr);
+        !was_capped && self.is_capped()
+    }
+
+    fn is_capped(&self) -> bool {
+        self.count >= MAX_ENABLE_REFUSALS
+    }
+
+    fn capped_hr(&self) -> Option<HRESULT> {
+        self.is_capped().then_some(self.last_hr).flatten()
+    }
+}
+
+/// Tracks consecutive refused enable attempts and the last refusal `HRESULT`.
+/// Lock order: `GIVING` then `REFUSAL`. Never hold `REFUSAL` across a driver
+/// call so `status()` and `set()` never block on driver pacing.
+static REFUSAL: Mutex<RefusalState> = Mutex::new(RefusalState { epoch: 0, count: 0, last_hr: None });
+
+/// Asks for Anti-Lag 2 (`on`) or for it off, from any thread at any time:
+/// the settings do this at start and the menu while the title runs. The
+/// driver hears it at the next game tick; while off, nothing is loaded.
+///
+/// Toggling `on` resets any accumulated or capped enable refusals so the
+/// next enable gets a fresh bounded retry window ([`MAX_ENABLE_REFUSALS`]
+/// consecutive attempts); passing the current value leaves refusal state
+/// unchanged.
+pub fn set(on: bool) {
+    set_wanted(on, &WANTED, &REFUSAL);
+}
+
+fn set_wanted(on: bool, wanted: &AtomicBool, refusal: &Mutex<RefusalState>) {
+    let mut state = refusal.lock().unwrap_or_else(PoisonError::into_inner);
+    if wanted.swap(on, Relaxed) != on {
+        state.reset();
+    }
+}
+
+fn enable_refusal_reason(hr: HRESULT) -> String {
+    format!("driver refused Anti-Lag 2 initialization ({hr:?})")
+}
+
+/// For the settings menu: how Anti-Lag 2 stands now. Empty while it runs;
+/// otherwise why it cannot, or where the last change went.
 pub fn status() -> String {
-    let wanted = wanted_setting();
-    if wanted == 0 {
+    if !wanted() {
         return String::new();
     }
-    if !crate::vendor::is_amd() {
-        return "Radeon cards only.".to_owned();
+    let api_state = API.get().map(|res| res.as_ref().map(|_| ()).map_err(String::as_str));
+    status_for(true, api_state, fg_enabled(), GIVEN.load(Relaxed), &REFUSAL)
+}
+
+fn status_for(
+    wanted: bool,
+    api_state: Option<Result<(), &str>>,
+    fg_enabled: bool,
+    given: u32,
+    refusal: &Mutex<RefusalState>,
+) -> String {
+    if !wanted {
+        return String::new();
     }
-    if crate::xefg::on() {
-        return "Paused while XeSS frame generation uses XeLL.".to_owned();
+    // The driver's absence first: frame generation stopping would not help.
+    if let Some(Err(why)) = api_state {
+        return format!("Not available: {why}");
     }
-    if crate::dlssfg::running().is_some() && !with_fg() {
-        return "Paused while frame generation runs.".to_owned();
+    // Surface capped enable refusals ahead of frame generation and "next tick"
+    // so unsupported drivers report why Anti-Lag 2 cannot enable.
+    if let Some(hr) = refusal.lock().unwrap_or_else(PoisonError::into_inner).capped_hr() {
+        let why = enable_refusal_reason(hr);
+        return format!("Not available: {why}");
     }
-    if GIVEN.load(Relaxed) != wanted {
-        return "Given to the driver at the title's next frame.".to_owned();
+    if fg_enabled {
+        return "Off while frame generation runs.".to_owned();
     }
-    match API.get() {
-        Some(Err(why)) => format!("Not there: {why}."),
-        _ if !ACTIVE.load(Relaxed) => "The driver refused it.".to_owned(),
-        _ => String::new(),
+    match api_state {
+        Some(Ok(())) if given == MODE_ON => String::new(),
+        _ => "Given to the driver at the title's next game tick.".to_owned(),
     }
 }
 
-fn load() -> Result<Api, String> {
-    let host = crate::host::host().ok_or("no host device")?;
-    // SAFETY: a module the D3D12 runtime has loaded for a Radeon device.
-    let module: HMODULE = unsafe { GetModuleHandleA(s!("amdxc64.dll")) }
-        .map_err(|_| "amdxc64.dll is not loaded (not Radeon's driver)".to_owned())?;
-    // SAFETY: the driver's export, with the SDK's signature.
-    let create = unsafe { GetProcAddress(module, s!("AmdExtD3DCreateInterface")) }
-        .ok_or("the driver has no AmdExtD3DCreateInterface (update the Radeon driver)")?;
-    type Create = unsafe extern "C" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
-    // SAFETY: as the SDK declares it.
-    let create: Create = unsafe { std::mem::transmute(create) };
-    let mut api: *mut c_void = std::ptr::null_mut();
-    // SAFETY: the host device as the outer object, our out pointer.
-    let hr = unsafe { create(host.device.as_raw(), &IID_ANTI_LAG, &mut api) };
-    if hr.is_err() || api.is_null() {
-        return Err(format!("the driver has no Anti-Lag 2 ({hr:?}; Adrenalin 24.x or newer has it)"));
-    }
-    let api = Api(api);
-    // Off to begin with, as the SDK's Initialize does.
-    let hr = api.update(&mut v1(false) as *mut ApiDataV1 as *mut c_void);
-    if hr.is_err() {
-        // SAFETY: the reference the driver gave us.
-        unsafe {
-            let vtbl = *(api.0 as *const *const Vtbl);
-            ((*vtbl).release)(api.0);
-        }
-        return Err(format!("the driver refused Anti-Lag 2 ({hr:?})"));
-    }
-    Ok(api)
+pub(crate) fn should_run(wanted: bool, fg_enabled: bool) -> bool {
+    wanted && !fg_enabled
 }
 
-fn v1(on: bool) -> ApiDataV1 {
-    ApiDataV1 {
-        size: size_of::<ApiDataV1>() as u32,
-        version: 1,
-        mode: if on { 1 } else { 2 },
-        control: std::ptr::null(),
-        control_len: 0,
-        max_fps: 0,
-    }
+fn wanted() -> bool {
+    WANTED.load(Relaxed)
 }
 
-/// The interface while Anti-Lag 2 is on; a change of what is asked for is
-/// given to the driver first.
-fn api() -> Option<&'static Api> {
-    let wanted = wanted_now();
-    if GIVEN.load(Relaxed) != wanted {
-        give(wanted);
-    }
-    if !ACTIVE.load(Relaxed) {
-        return None;
-    }
-    API.get()?.as_ref().ok()
+/// Whether frames are being generated by any generator (`crate::dlssfg`):
+/// a count was taken at a present (`generated_each() != 0`) or a generator
+/// is running now (`running().is_some()`), so Anti-Lag yields exactly while
+/// a generated frame is pacing the queue.
+fn fg_enabled() -> bool {
+    crate::dlssfg::generated_each() != 0
+        || crate::dlssfg::running().is_some()
+        || crate::xefg::reserves_latency()
 }
 
-/// What is asked for, but off while XeSS frame generation runs XeLL
-/// pacer (two limiters on one frame; Reflex pauses there too).
-fn wanted_now() -> u8 {
-    let wanted = wanted_setting();
-    if wanted != 0 && crate::xefg::on() {
-        static SAID: AtomicBool = AtomicBool::new(false);
-        if !SAID.swap(true, Relaxed) {
-            tracing::info!("Anti-Lag 2: paused while XeSS frame generation uses XeLL");
-        }
-        return 0;
-    }
-    // And while the layer's own frame generation runs: with it, the driver's
-    // delay held every frame about 200 ms (5 fps) on RX 9070 cards
-    // (LARP_ANTILAG_WITH_FG=1 keeps both, for testing).
-    if wanted != 0 && crate::dlssfg::running().is_some() && !with_fg() {
-        static SAID: AtomicBool = AtomicBool::new(false);
-        if !SAID.swap(true, Relaxed) {
-            tracing::info!("Anti-Lag 2: paused while frame generation runs");
-        }
-        return 0;
-    }
-    wanted
-}
+/// The driver's interface, or why there is none; looked for at the first
+/// tick that asks for it, and never while the option is off.
+static API: OnceLock<Result<Api, String>> = OnceLock::new();
 
-fn with_fg() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_ANTILAG_WITH_FG").is_some_and(|v| v == "1"))
-}
-
-#[cold]
-fn give(wanted: u8) {
-    static GIVING: Mutex<()> = Mutex::new(());
-    let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
-    if GIVEN.load(Relaxed) == wanted {
-        return;
-    }
-    let on = wanted != 0;
-    // Never looked for on another vendor's card, nor while it stays off.
-    let api = if on && crate::vendor::is_amd() { Some(API.get_or_init(load)) } else { API.get() };
-    let active = match api {
-        None => false,
-        Some(Err(why)) => {
-            if on {
-                tracing::info!("Anti-Lag 2: not available: {why}");
+/// The driver's interface: `make` allows the first call to create it.
+fn api(make: bool) -> Option<&'static Api> {
+    let loaded = if make {
+        API.get_or_init(|| {
+            let made = crate::host::host()
+                .map(|h| h.device.clone())
+                .ok_or_else(|| "no host device".to_owned())
+                .and_then(|device| create(&device));
+            if let Err(why) = &made {
+                tracing::info!("Anti-Lag 2 requested but unavailable: {why}");
             }
-            false
-        }
-        Some(Ok(api)) => {
-            let hr = api.update(&mut v1(on) as *mut ApiDataV1 as *mut c_void);
-            if hr.is_err() {
-                tracing::warn!(?hr, "Anti-Lag 2: the driver refused the mode");
-                false
-            } else {
-                tracing::info!(
-                    on,
-                    "Anti-Lag 2: {}",
-                    if on {
-                        "on; the update thread waits before each game tick for as long as the driver says"
-                    } else {
-                        "off"
-                    }
-                );
-                on
-            }
-        }
+            made
+        })
+    } else {
+        API.get()?
     };
-    ACTIVE.store(active, Relaxed);
-    GIVEN.store(wanted, Relaxed);
+    loaded.as_ref().ok()
 }
 
-/// The title's update thread is about to run a game tick (and read the
-/// pads): the driver's delay.
-pub(crate) fn tick() {
-    let Some(api) = api() else { return };
-    let _zone = larp_tracy::zone!("Anti-Lag 2: the driver's delay before the game tick");
-    let before = std::time::Instant::now();
-    let hr = api.update(std::ptr::null_mut());
-    // S_OK and S_FALSE are both fine (the SDK's Update).
-    if hr.is_err() {
-        REFUSED.fetch_add(1, Relaxed);
+fn create(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Result<Api, String> {
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    use windows::core::s;
+    type Create = unsafe extern "system" fn(
+        outer: *mut c_void,
+        riid: *const GUID,
+        out: *mut *mut c_void,
+    ) -> HRESULT;
+    // SAFETY: queries already-loaded AMD D3D12 user-mode driver DLL.
+    let module = unsafe { GetModuleHandleA(s!("amdxc64.dll")) }
+        .map_err(|_| "amdxc64.dll not loaded".to_owned())?;
+    // SAFETY: resolves documented AMD extension factory export.
+    let proc = unsafe { GetProcAddress(module, s!("AmdExtD3DCreateInterface")) }
+        .ok_or_else(|| "driver does not export AmdExtD3DCreateInterface".to_owned())?;
+    // SAFETY: matches AMD Anti-Lag 2 SDK factory signature.
+    let create_fn: Create = unsafe { std::mem::transmute(proc) };
+    let mut out = std::ptr::null_mut();
+    // SAFETY: host D3D12 device passed as outer IUnknown; out is local stack storage.
+    let hr = unsafe { create_fn(device.as_raw(), &IID_ANTI_LAG, &mut out) };
+    if hr.is_err() || out.is_null() {
+        return Err(format!("driver returned no IAmdExtAntiLagApi ({hr:?})"));
     }
-    let waited = before.elapsed().as_micros() as u64;
-    crate::host::note_hitch_us(crate::host::HITCH_ANTILAG, waited);
-    DELAYS.fetch_add(1, Relaxed);
-    DELAYED_US.fetch_add(waited, Relaxed);
-    LONGEST_US.fetch_max(waited, Relaxed);
+    Ok(Api(out))
 }
 
 fn mark(flags: u32) {
-    let Some(api) = api() else { return };
-    let mut data = ApiDataV2 { size: size_of::<ApiDataV2>() as u32, version: 2, flags, frame: 0, reserved: [0; 19] };
-    if api.update(&mut data as *mut ApiDataV2 as *mut c_void).is_err() {
-        REFUSED.fetch_add(1, Relaxed);
+    if !wanted() || GIVEN.load(Relaxed) != MODE_ON {
+        return;
+    }
+    let Some(api) = api(false) else { return };
+    let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
+    let hr = api.mark(flags);
+    if hr != S_OK {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!(?hr, flags, "Anti-Lag 2: the driver refused a frame generation marker (said once)"));
     }
 }
 
@@ -310,43 +365,456 @@ pub(crate) fn frame_type(generated: bool) {
     mark(SIGNAL_FG_FRAME_TYPE | if generated { IS_INTERPOLATED_FRAME } else { 0 });
 }
 
-/// The log's line of what was counted since the last, while it is on.
-pub(crate) fn line() {
-    if !ACTIVE.load(Relaxed) {
+/// One game tick's start, on the title's update thread, before the tick
+/// reads the pad: on while no frame is generated, told off once when
+/// generation starts. Each active tick requests pacing, including the
+/// tick that enables Anti-Lag 2.
+///
+/// Outside the game there is no tick, so the driver is not called there;
+/// the last mode it was given stands. Turning the option off (the menu) is
+/// retried on each tick until the driver accepts it, then nothing.
+pub fn tick_start() {
+    let wanted = wanted();
+    // Off, and the driver is not on (never told, or already told off):
+    // nothing to load or take back. This is all a tick costs without the
+    // option, before and after it was ever on.
+    if !wanted && GIVEN.load(Relaxed) != MODE_ON {
         return;
     }
-    let delays = DELAYS.swap(0, Relaxed);
-    tracing::debug!(
-        "Anti-Lag 2 since the last line: {} delays before a game tick, {:.1} ms on average, the longest {:.1} ms; calls refused {}",
-        delays,
-        DELAYED_US.swap(0, Relaxed) as f64 / 1e3 / delays.max(1) as f64,
-        LONGEST_US.swap(0, Relaxed) as f64 / 1e3,
-        REFUSED.swap(0, Relaxed),
-    );
+    let run = should_run(wanted, fg_enabled());
+    let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
+    // Only a tick that runs Anti-Lag 2 may create the interface: frame
+    // generation starting or the option going off uses the one there is.
+    let Some(api) = api(run) else {
+        return;
+    };
+    let hr = update_tick(wanted, run, &GIVEN, &ASKED, &REFUSAL, |data| api.update(data));
+    if hr != S_OK {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!(?hr, run, "Anti-Lag 2: the driver refused a tick's update (said once)"));
+    }
+}
+
+fn update_tick(
+    wanted: bool,
+    run: bool,
+    given: &AtomicU32,
+    asked: &AtomicBool,
+    refusal: &Mutex<RefusalState>,
+    mut update: impl FnMut(Option<&mut ApiDataV1>) -> HRESULT,
+) -> HRESULT {
+    if !wanted {
+        let mut state = refusal.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.count != 0 || state.last_hr.is_some() {
+            state.reset();
+        }
+    }
+    let previous = given.load(Relaxed);
+    if !run && previous != MODE_ON {
+        return S_OK;
+    }
+    let mode = if run { MODE_ON } else { MODE_OFF };
+    // The cap is always zero, so only a mode change needs settings. Keep
+    // even the first enable outside API's OnceLock so any non-S_OK result
+    // (including S_FALSE, per ffx_antilag2_dx12.h) retries up to
+    // MAX_ENABLE_REFUSALS times on subsequent ticks.
+    if previous != mode {
+        let seen_epoch = if mode == MODE_ON {
+            let state = refusal.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.is_capped() {
+                return S_OK;
+            }
+            Some(state.epoch)
+        } else {
+            None
+        };
+        let hr = update(Some(&mut ApiDataV1::mode(mode)));
+        if hr != S_OK {
+            if let Some(epoch) = seen_epoch {
+                let newly_capped = {
+                    let mut state = refusal.lock().unwrap_or_else(PoisonError::into_inner);
+                    state.epoch == epoch && state.record(hr)
+                };
+                if newly_capped {
+                    tracing::info!(
+                        "Anti-Lag 2: stopping enable retries after {MAX_ENABLE_REFUSALS} consecutive refused attempts ({hr:?}); toggle off and on to retry"
+                    );
+                }
+            }
+            return hr;
+        }
+        if let Some(epoch) = seen_epoch {
+            let mut state = refusal.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.epoch == epoch {
+                state.clear_refusals();
+            }
+        }
+        if previous == NONE {
+            tracing::info!("Anti-Lag 2 active");
+        } else if wanted != asked.load(Relaxed) {
+            tracing::info!("Anti-Lag 2 {}", if run { "on" } else { "off" });
+        } else {
+            tracing::info!("Anti-Lag 2: frame generation {}", if run { "stopped, on again" } else { "started, off" });
+        }
+        asked.store(wanted, Relaxed);
+        given.store(mode, Relaxed);
+    }
+    // The SDK's null call requests the delay, even on a transition tick, and
+    // explicitly accepts S_OK or S_FALSE as success. Its result cannot undo
+    // a mode the driver already accepted.
+    let hr = update(None);
+    if hr == S_OK || hr == S_FALSE { S_OK } else { hr }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL};
 
     #[test]
-    fn flags_are_the_sdk_bitfields() {
+    fn changes_mode_once_and_paces_each_tick_before_input() {
+        let given = AtomicU32::new(NONE);
+        let asked = AtomicBool::new(false);
+        let refusal = Mutex::new(RefusalState::default());
+        let mut calls = Vec::new();
+        for fg in [true, false, false, true, true, false] {
+            let hr = update_tick(true, should_run(true, fg), &given, &asked, &refusal, |data| {
+                calls.push(data.map(|d| d.mode));
+                S_OK
+            });
+            assert!(hr.is_ok());
+        }
+        assert_eq!(
+            calls,
+            [Some(MODE_ON), None, None, Some(MODE_OFF), None, Some(MODE_ON), None]
+        );
+        assert_eq!(given.load(Relaxed), MODE_ON);
+    }
+
+    #[test]
+    fn refused_mode_keeps_the_last_accepted_settings_and_retries() {
+        let given = AtomicU32::new(NONE);
+        let asked = AtomicBool::new(false);
+        let refusal = Mutex::new(RefusalState::default());
+        for (on, previous, mode) in [(true, NONE, MODE_ON), (false, MODE_ON, MODE_OFF)] {
+            let hr = update_tick(on, on, &given, &asked, &refusal, |data| {
+                assert_eq!(data.map(|d| d.mode), Some(mode));
+                E_FAIL
+            });
+            assert_eq!(hr, E_FAIL);
+            assert_eq!(given.load(Relaxed), previous);
+            assert_eq!(asked.load(Relaxed), previous == MODE_ON);
+
+            let mut calls = Vec::new();
+            let hr = update_tick(on, on, &given, &asked, &refusal, |data| {
+                calls.push(data.map(|d| d.mode));
+                S_OK
+            });
+            assert_eq!(hr, S_OK);
+            assert_eq!(calls, [Some(mode), None]);
+            assert_eq!(given.load(Relaxed), mode);
+            assert_eq!(asked.load(Relaxed), on);
+        }
+    }
+
+    #[test]
+    fn failed_delay_retries_only_the_delay_after_a_successful_enable() {
+        let given = AtomicU32::new(NONE);
+        let asked = AtomicBool::new(false);
+        let refusal = Mutex::new(RefusalState::default());
+        let hr = update_tick(true, true, &given, &asked, &refusal, |data| {
+            if data.is_some() { S_OK } else { E_FAIL }
+        });
+        assert_eq!(hr, E_FAIL);
+        assert_eq!(given.load(Relaxed), MODE_ON);
+        assert!(asked.load(Relaxed));
+
+        let hr = update_tick(true, true, &given, &asked, &refusal, |data| {
+            assert!(data.is_none());
+            S_FALSE
+        });
+        assert_eq!(hr, S_OK);
+        assert_eq!(given.load(Relaxed), MODE_ON);
+
+        let unexpected = HRESULT(2);
+        let hr = update_tick(true, true, &given, &asked, &refusal, |data| {
+            assert!(data.is_none());
+            unexpected
+        });
+        assert_eq!(hr, unexpected);
+        assert_eq!(given.load(Relaxed), MODE_ON);
+    }
+
+    #[test]
+    fn s_false_settings_retries_while_s_false_pacing_succeeds() {
+        let given = AtomicU32::new(NONE);
+        let asked = AtomicBool::new(false);
+        let refusal = Mutex::new(RefusalState::default());
+        for (on, previous, mode) in [(true, NONE, MODE_ON), (false, MODE_ON, MODE_OFF)] {
+            let mut calls = Vec::new();
+            let hr = update_tick(on, on, &given, &asked, &refusal, |data| {
+                calls.push(data.map(|d| d.mode));
+                S_FALSE
+            });
+            assert_eq!(hr, S_FALSE);
+            assert_eq!(calls, [Some(mode)]);
+            assert_eq!(given.load(Relaxed), previous);
+            assert_eq!(asked.load(Relaxed), previous == MODE_ON);
+
+            calls.clear();
+            let hr = update_tick(on, on, &given, &asked, &refusal, |data| {
+                calls.push(data.as_ref().map(|d| d.mode));
+                if data.is_some() { S_OK } else { S_FALSE }
+            });
+            assert_eq!(hr, S_OK);
+            assert_eq!(calls, [Some(mode), None]);
+            assert_eq!(given.load(Relaxed), mode);
+            assert_eq!(asked.load(Relaxed), on);
+        }
+
+        // Steady-state pacing with S_FALSE succeeds after re-enabling.
+        let hr = update_tick(true, true, &given, &asked, &refusal, |data| {
+            if data.is_some() { S_OK } else { S_FALSE }
+        });
+        assert_eq!(hr, S_OK);
+        assert_eq!(given.load(Relaxed), MODE_ON);
+
+        let mut calls = Vec::new();
+        let hr = update_tick(true, true, &given, &asked, &refusal, |data| {
+            calls.push(data.map(|d| d.mode));
+            S_FALSE
+        });
+        assert_eq!(hr, S_OK);
+        assert_eq!(calls, [None]);
+        assert_eq!(given.load(Relaxed), MODE_ON);
+    }
+
+    #[test]
+    fn transient_enable_refusal_below_cap_retries_and_clears_state() {
+        let given = AtomicU32::new(NONE);
+        let asked = AtomicBool::new(false);
+        let refusal = Mutex::new(RefusalState::default());
+
+        for expected_hr in [S_FALSE, E_FAIL] {
+            let mut calls = Vec::new();
+            let hr = update_tick(true, true, &given, &asked, &refusal, |data| {
+                calls.push(data.map(|d| d.mode));
+                expected_hr
+            });
+            assert_eq!(hr, expected_hr);
+            assert_eq!(calls, [Some(MODE_ON)]);
+            assert_eq!(given.load(Relaxed), NONE);
+            assert!(!asked.load(Relaxed));
+            assert_eq!(
+                status_for(true, Some(Ok(())), false, given.load(Relaxed), &refusal),
+                "Given to the driver at the title's next game tick."
+            );
+        }
+
+        let mut calls = Vec::new();
+        let hr = update_tick(true, true, &given, &asked, &refusal, |data| {
+            calls.push(data.as_ref().map(|d| d.mode));
+            if data.is_some() { S_OK } else { S_FALSE }
+        });
+        assert_eq!(hr, S_OK);
+        assert_eq!(calls, [Some(MODE_ON), None]);
+        assert_eq!(given.load(Relaxed), MODE_ON);
+        assert!(asked.load(Relaxed));
+        assert_eq!(status_for(true, Some(Ok(())), false, given.load(Relaxed), &refusal), "");
+        let state = *refusal.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(state.count, 0);
+        assert_eq!(state.last_hr, None);
+
+        // Positive control: frame generation off -> on clears nothing across pause,
+        // so only the earlier S_OK reset gave a fresh retry window here.
+        calls.clear();
+        let hr = update_tick(true, false, &given, &asked, &refusal, |data| {
+            calls.push(data.map(|d| d.mode));
+            S_OK
+        });
+        assert_eq!(hr, S_OK);
+        assert_eq!(calls, [Some(MODE_OFF), None]);
+        for _ in 0..(MAX_ENABLE_REFUSALS - 1) {
+            let hr = update_tick(true, true, &given, &asked, &refusal, |data| {
+                assert_eq!(data.map(|d| d.mode), Some(MODE_ON));
+                E_FAIL
+            });
+            assert_eq!(hr, E_FAIL);
+        }
+        calls.clear();
+        let hr = update_tick(true, true, &given, &asked, &refusal, |data| {
+            calls.push(data.map(|d| d.mode));
+            S_OK
+        });
+        assert_eq!(hr, S_OK);
+        assert_eq!(calls, [Some(MODE_ON), None]);
+        assert_eq!(given.load(Relaxed), MODE_ON);
+    }
+
+    #[test]
+    fn refused_enables_stop_at_cap_and_surface_reason_in_status() {
+        let given = AtomicU32::new(NONE);
+        let asked = AtomicBool::new(false);
+        let refusal = Mutex::new(RefusalState::default());
+
+        let refusals = [S_FALSE, E_FAIL, E_NOTIMPL];
+        assert_eq!(refusals.len(), MAX_ENABLE_REFUSALS as usize);
+        for expected_hr in refusals {
+            let mut calls = Vec::new();
+            let hr = update_tick(true, true, &given, &asked, &refusal, |data| {
+                calls.push(data.map(|d| d.mode));
+                expected_hr
+            });
+            assert_eq!(hr, expected_hr);
+            assert_eq!(calls, [Some(MODE_ON)]);
+        }
+
+        // Subsequent active ticks stop calling UpdateAntiLagState altogether.
+        for _ in 0..3 {
+            let mut calls = Vec::new();
+            let hr = update_tick(true, true, &given, &asked, &refusal, |data| {
+                calls.push(data.map(|d| d.mode));
+                S_OK
+            });
+            assert_eq!(hr, S_OK);
+            assert!(calls.is_empty());
+            assert_eq!(given.load(Relaxed), NONE);
+        }
+
+        // Frame generation transitions while wanted == true do not reset the cap.
+        for run in [false, true] {
+            let mut calls = Vec::new();
+            let hr = update_tick(true, run, &given, &asked, &refusal, |data| {
+                calls.push(data.map(|d| d.mode));
+                S_OK
+            });
+            assert_eq!(hr, S_OK);
+            assert!(calls.is_empty());
+        }
+
+        let expected_reason = enable_refusal_reason(E_NOTIMPL);
+        let expected_status = format!("Not available: {expected_reason}");
+        let actual_status = status_for(true, Some(Ok(())), false, given.load(Relaxed), &refusal);
+        assert_eq!(actual_status, expected_status);
+        assert!(actual_status.contains(&format!("{E_NOTIMPL:?}")));
+        assert!(actual_status.contains("driver refused Anti-Lag 2 initialization"));
+        assert_ne!(actual_status, "Given to the driver at the title's next game tick.");
+
+        // Capped refusal also takes precedence over frame generation status, while !wanted stays empty.
+        assert_eq!(
+            status_for(true, Some(Ok(())), true, given.load(Relaxed), &refusal),
+            expected_status
+        );
+        assert_eq!(status_for(false, Some(Ok(())), false, given.load(Relaxed), &refusal), "");
+    }
+
+    #[test]
+    fn toggling_off_and_on_resets_enable_refusal_cap() {
+        let wanted = AtomicBool::new(false);
+        let given = AtomicU32::new(NONE);
+        let asked = AtomicBool::new(false);
+        let refusal = Mutex::new(RefusalState::default());
+
+        set_wanted(true, &wanted, &refusal);
+        for _ in 0..MAX_ENABLE_REFUSALS {
+            let hr = update_tick(wanted.load(Relaxed), true, &given, &asked, &refusal, |data| {
+                assert_eq!(data.map(|d| d.mode), Some(MODE_ON));
+                E_FAIL
+            });
+            assert_eq!(hr, E_FAIL);
+        }
+
+        // Redundant set(true) preserves the refusal cap.
+        set_wanted(true, &wanted, &refusal);
+        let mut calls = Vec::new();
+        let hr = update_tick(wanted.load(Relaxed), true, &given, &asked, &refusal, |data| {
+            calls.push(data.map(|d| d.mode));
+            S_OK
+        });
+        assert_eq!(hr, S_OK);
+        assert!(calls.is_empty());
+        assert_eq!(
+            status_for(wanted.load(Relaxed), Some(Ok(())), false, given.load(Relaxed), &refusal),
+            format!("Not available: {}", enable_refusal_reason(E_FAIL))
+        );
+
+        // Toggling off clears the refusal state and status, and toggling back on gives a fresh window.
+        set_wanted(false, &wanted, &refusal);
+        assert_eq!(
+            status_for(wanted.load(Relaxed), Some(Ok(())), false, given.load(Relaxed), &refusal),
+            ""
+        );
+        {
+            let state = *refusal.lock().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(state.count, 0);
+            assert_eq!(state.last_hr, None);
+        }
+
+        set_wanted(true, &wanted, &refusal);
+        assert_eq!(
+            status_for(wanted.load(Relaxed), Some(Ok(())), false, given.load(Relaxed), &refusal),
+            "Given to the driver at the title's next game tick."
+        );
+        for _ in 0..MAX_ENABLE_REFUSALS {
+            let hr = update_tick(wanted.load(Relaxed), true, &given, &asked, &refusal, |data| {
+                assert_eq!(data.map(|d| d.mode), Some(MODE_ON));
+                S_FALSE
+            });
+            assert_eq!(hr, S_FALSE);
+        }
+        calls.clear();
+        let hr = update_tick(wanted.load(Relaxed), true, &given, &asked, &refusal, |data| {
+            calls.push(data.map(|d| d.mode));
+            S_OK
+        });
+        assert_eq!(hr, S_OK);
+        assert!(calls.is_empty());
+        assert_eq!(
+            status_for(wanted.load(Relaxed), Some(Ok(())), false, given.load(Relaxed), &refusal),
+            format!("Not available: {}", enable_refusal_reason(S_FALSE))
+        );
+
+        // Another off/on toggle succeeds when the driver accepts MODE_ON.
+        set_wanted(false, &wanted, &refusal);
+        set_wanted(true, &wanted, &refusal);
+        calls.clear();
+        let hr = update_tick(wanted.load(Relaxed), true, &given, &asked, &refusal, |data| {
+            calls.push(data.map(|d| d.mode));
+            S_OK
+        });
+        assert_eq!(hr, S_OK);
+        assert_eq!(calls, [Some(MODE_ON), None]);
+        assert_eq!(given.load(Relaxed), MODE_ON);
+        assert_eq!(
+            status_for(wanted.load(Relaxed), Some(Ok(())), false, given.load(Relaxed), &refusal),
+            ""
+        );
+    }
+
+    #[test]
+    fn markers_are_the_sdk_bitfields() {
         // unused0, unused1, signalFgFrameType, isInterpolatedFrame,
         // signalGetUserInputIdx, signalEndOfFrameIdx: bits 0..5.
         assert_eq!(SIGNAL_FG_FRAME_TYPE, 4);
         assert_eq!(IS_INTERPOLATED_FRAME, 8);
         assert_eq!(SIGNAL_END_OF_FRAME, 32);
-        assert_eq!(std::mem::offset_of!(ApiDataV2, frame), 16);
-        assert_eq!(std::mem::offset_of!(ApiDataV1, control), 16);
+        let data = ApiDataV2::marker(SIGNAL_END_OF_FRAME);
+        assert_eq!(data.version, 2);
+        assert_eq!(data.flags, SIGNAL_END_OF_FRAME);
     }
 
     #[test]
-    fn env_parsing_defaults_on_and_honors_disable_words() {
-        for on in [None, Some(""), Some("1"), Some("on"), Some("true"), Some("yes")] {
-            assert!(parse_env(on), "{on:?}");
-        }
-        for off in [Some("0"), Some("off"), Some(" OFF "), Some("false"), Some("no")] {
-            assert!(!parse_env(off), "{off:?}");
-        }
+    fn anti_lag_starts_off_is_asked_and_yields_to_framegen() {
+        // Off until the settings ask; asking loads nothing.
+        assert!(!wanted());
+        set(true);
+        assert!(wanted());
+        set(false);
+        assert!(!wanted());
+
+        assert!(!should_run(false, false));
+        assert!(!should_run(false, true));
+        assert!(should_run(true, false));
+        assert!(!should_run(true, true));
     }
 }

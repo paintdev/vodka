@@ -1,6 +1,6 @@
 import { closeDropdown, dropdownTarget, syncDropdowns } from './dropdown'
 import { backendText } from './backend-text'
-import {
+import { nativeBlocked, nvidiaDriver,
   allowsNative,
   automaticSwitchOptions,
   decorationResolution,
@@ -26,6 +26,7 @@ import {
   type LaunchFieldMeta,
   type SegmentedOption,
 } from './controls'
+import { gameDisplayOptions } from './displays'
 import { getLanguage, t } from './i18n'
 import { frameGenProvider, launchHook, runtimePlan, vendor, warnNeuralRendering } from './runtimePlan'
 import { state } from './state'
@@ -45,6 +46,7 @@ const TITLE_CASE: Values = {
   xess: 'XeSS',
   rcas: 'RCAS',
   cas: 'CAS',
+  usb: 'USB',
   nis: 'NIS',
   off: 'Off',
   on: 'On',
@@ -71,6 +73,12 @@ const TITLE_CASE: Values = {
   standard: 'Standard',
   cinematic: 'Cinematic',
   auto: 'Auto',
+  'top-left': 'Top left',
+  'top-right': 'Top right',
+  'bottom-left': 'Bottom left',
+  'bottom-right': 'Bottom right',
+  'top-center': 'Top center',
+  'bottom-center': 'Bottom center',
 }
 
 function el<T extends HTMLElement = HTMLElement>(id: string): T | null {
@@ -123,6 +131,10 @@ function isNvidiaGpu(): boolean {
   return vendor(state.hardware) === 'nvidia'
 }
 
+function isAmdGpu(): boolean {
+  return vendor(state.hardware) === 'amd'
+}
+
 // Keep workstation models and suffixes in sync with dlss/nr/runtime.rs.
 function neuralRenderingGpu(gpu: string): boolean {
   const name = gpu.replace(/\0+$/, '').replace(/[ \t\n\r\f]+/g, ' ').replace(/^ | $/g, '')
@@ -147,7 +159,7 @@ function selectedRuntimes() {
     upscaler: settingValue('upscaler'), generator: settingValue('frame_generator'),
     generation: settingValue('frame_generation'), rr: settingValue('ray_reconstruction'),
     int8: state.config.launch.dlssInt8 !== 'off', unlocker: state.config.launch.useMfgUnlocker,
-    customUnlocker: !!state.config.launch.mfgUnlocker, neuralRendering: settingValue('neural_rendering') === 'on',
+    customUnlocker: !!state.config.launch.mfgUnlocker,
     frameWarp: settingValue('frame_warp'),
   }, state.boot?.platform?.agility)
 }
@@ -193,10 +205,17 @@ function settingValue(key: string, source: 'effective' | 'saved' = 'effective'):
 function isTitleModified(key: string): boolean {
   if (state.config?.linux?.pins && Object.hasOwn(state.config.linux.pins, key)) return false
   const saved = settingValue(key, 'saved')
-  // F10 writes the default's own name (sharp, on), and switch-off controls write an explicit off (#5431).
+  // These switches save an explicit Off at their default position (#5431).
+  const isSwitchOff = typeof titleSwitchOff !== 'undefined' && titleSwitchOff[key] === 'off'
+  if (
+    saved === 'off' &&
+    (isSwitchOff ||
+      ['first_person', 'ray_reconstruction', 'raw_reflections', 'full_reflections', 'neural_rendering', 'frame_warp', 'anti_lag'].includes(key))
+  ) {
+    return false
+  }
   const same = segmentedTitleControls[key]?.find(option => option.value === 'default')?.matches
-  const isSwitchOff = typeof titleSwitchOff !== 'undefined' ? titleSwitchOff[key] === 'off' : key === 'first_person'
-  return saved !== 'default' && !same?.includes(saved) && !(isSwitchOff && saved === 'off')
+  return saved !== 'default' && !isAutoDefault(state.definitions.get(key), saved) && !same?.includes(saved)
 }
 
 function isLaunchModified(key: keyof LaunchOptions): boolean {
@@ -217,8 +236,7 @@ function selectedFrameGenProvider(multiplier = settingValue('frame_generation'),
 
 function selectedLaunchHook(multiplier = settingValue('frame_generation'), generator = settingValue('frame_generator')) {
   const int8 = state.config.launch.dlssInt8
-  return launchHook(isNvidiaGpu() ? state.hardware?.arch : undefined, !!int8 && int8 !== 'off', multiplier, generator,
-    settingValue('neural_rendering') === 'on')
+  return launchHook(isNvidiaGpu() ? state.hardware?.arch : undefined, !!int8 && int8 !== 'off', multiplier, generator)
 }
 
 function unlockerRelevant(): boolean {
@@ -236,7 +254,7 @@ function dlssFgStackState(multiplier = settingValue('frame_generation'), generat
   const unlock = hook === 'unlocker' && launch.useMfgUnlocker
   if (hook === 'int8') required.push('dlss-int8')
   if (unlock && !launch.mfgUnlocker) required.push('mfg')
-  // A hook that only stands by for F10 needs its packages too.
+  // The INT8 proxy may still be active for upscaling.
   const needed = provider !== 'none' || hook === 'int8' || unlock
   return {
     provider, streamlineReady: ok('streamline'), mfgReady: ok('mfg'),
@@ -301,24 +319,54 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   if (key === 'ultrawide' && state.config.launch.resolution !== 'default') {
     return { disabled: true, offHint: t('An explicit resolution sets aspect and UI itself.') }
   }
-  if (key === 'allowTearing' && state.config.launch.vsync) {
-    return { disabled: true, offHint: t('Unavailable while VSync is on.') }
-  }
-  if (state.config.launch.dsInput === 'sdl' && ['dsTriggers', 'dsTriggerStrength', 'dsLightbar'].includes(key)) {
+  // Each trigger's own strength and Always on stiffness.
+  const ownTriggers = ['controller_trigger_aim', 'controller_trigger_shoot', 'controller_trigger_brake', 'controller_trigger_gas', 'controller_trigger_stiffness']
+  if (state.config.launch.dsInput === 'sdl' && ['dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'controller_trigger_strength', ...ownTriggers, 'controller_light_bar', 'controller_light_bar_color', 'controller_light_bar_jason', 'controller_light_bar_lucia', 'controller_wanted_stars'].includes(key)) {
     return { disabled: true, offHint: t('SDL mode disables adaptive triggers and light bar. USB haptics still work.') }
   }
-  if (key === 'first_person_fov' && settingValue('first_person') !== 'on') {
+  // The runtime paces with VSync whenever LARP_VSYNC is set, so the tearing
+  // flag never applies while it is on (#4933). Show that precedence instead
+  // of rewriting either saved choice.
+  if (key === 'allowTearing' && state.config.launch.vsync) {
+    return { disabled: true, offHint: t('No effect while VSync is on. Turn off VSync to use it.') }
+  }
+  // What the firmware has off no program can turn on. The saved choice stays.
+  if (key === 'resizableBar' && state.hardware?.resizableBar === false) {
+    return { disabled: true, offHint: t('Off in your BIOS, or your card, driver or Windows does not support it. Look for Resizable BAR or Smart Access Memory in the BIOS.') }
+  }
+  // Whoever has it on already can always go back.
+  if (key === 'renderer' && state.config.launch.renderer !== 'native') {
+    const why = nativeBlocked(state.hardware)
+    if (why) return { disabled: true, offHint: t(why) }
+  }
+  if (key === 'shadow_smoothing' && ['default', 'low'].includes(settingValue('rt_local_shadows'))) {
+    return { disabled: true, offHint: t('Needs {0} on {1} or higher.', t('Ray-traced local shadows'), t('Medium')) }
+  }
+  if (key === 'first_person_fov' && ['default', 'off'].includes(settingValue('first_person'))) {
     return { disabled: true, offHint: t('Turn on {0} first.', t('First-person view')) }
+  }
+  if (!state.config.launch.dsTriggers && ownTriggers.includes(key)) {
+    return { disabled: true, offHint: t('Turn on {0} first.', t('Adaptive triggers')) }
   }
   const up = settingValue('upscaler')
   const fg = settingValue('frame_generation')
   const fgOff = fg === 'default' || fg === 'off'
   const gen = settingValue('frame_generator')
 
+  if (key === 'anti_lag') {
+    // A stale preference must always be switchable off.
+    if (settingValue('anti_lag') === 'on') return { disabled: false }
+    if (!isAmdGpu()) return { disabled: true, offHint: t('AMD Anti-Lag 2 requires an AMD graphics card.') }
+  }
   if (key === 'frame_warp' || key === 'frame_warp_reach') {
     // A saved conflict can be switched off, but its reach cannot be adjusted.
     const enabled = settingValue('frame_warp') === 'on'
-    if (key === 'frame_warp' && enabled) return { disabled: false }
+    if (key === 'frame_warp' && enabled) {
+      // The launcher labels the game's built-in upscaler (off) as TAAU.
+      return isNvidiaGpu() && up === 'off'
+        ? { disabled: false, offHint: t('Frame Warp is paused with TAAU. Choose DLSS, FSR or XeSS.') }
+        : { disabled: false }
+    }
     if (!isNvidiaGpu()) return { disabled: true, offHint: t(friendlyDescriptions.frame_warp) }
     if (up === 'off') return { disabled: true, offHint: t('Choose DLSS, FSR or XeSS to adjust this.') }
     const dlssGen = gen === 'dlss' || gen === 'default' // Auto selects DLSS on NVIDIA.
@@ -344,7 +392,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     }
     if (isNrChild && !enabled) return { disabled: true, offHint: t('Turn on {0} first.', t('Neural Rendering')) }
   }
-  if (!isNvidiaGpu() && ['dlssPreset', 'dlssInt8', 'ray_reconstruction', 'reflex', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {
+  if (!isNvidiaGpu() && ['dlssPreset', 'rrPreset', 'dlssInt8', 'ray_reconstruction', 'raw_reflections', 'reflex', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {
     return { disabled: true, offHint: t('DLSS needs an RTX card. FSR works on most GPUs.') }
   }
   if (key === 'upscaler_mode' || key === 'upscaler_sharpening') {
@@ -352,10 +400,20 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   }
   // INT8 can supply DLSS frame generation independently of the upscaler.
   if (key === 'dlssInt8' && frameGenProvider(state.hardware?.arch, true, fg, gen) === 'int8') return { disabled: false }
-  if (key === 'dlssPreset' || key === 'ray_reconstruction' || key === 'dlssInt8') {
+  if (['dlssPreset', 'rrPreset', 'ray_reconstruction', 'raw_reflections', 'dlssInt8'].includes(key)) {
     if (up === 'off' || up === 'fsr' || up === 'xess') {
       return { disabled: true, offHint: t('Only when Upscaler is set to DLSS or Auto.') }
     }
+    const rr = settingValue('ray_reconstruction') === 'on'
+    if (key === 'dlssPreset' && rr) {
+      return { disabled: true, offHint: t('Ray Reconstruction uses its own preset. Your SR choice is saved.') }
+    }
+    if (key === 'rrPreset' && !rr) {
+      return { disabled: true, offHint: t('Turn on {0} first.', t('Ray Reconstruction')) }
+    }
+  }
+  if (key === 'raw_reflections' && settingValue('ray_reconstruction') !== 'on') {
+    return { disabled: true, offHint: t('Turn on {0} first.', t('Ray Reconstruction')) }
   }
   if (key === 'upscaler_sharpener') {
     if (up === 'off' || up === 'xess') {
@@ -365,6 +423,11 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     if (sharp === 'off') {
       return { disabled: true, offHint: t('Only when Upscaler Sharpening is on.') }
     }
+  }
+  // Of 954 PCs with a 621 driver and a crash report, 340 had one inside that driver. With 617 it was 5 of 75.
+  if (key === 'frame_generation' && !fgOff && isNvidiaGpu() && (gen === 'dlss' || gen === 'default')) {
+    const driver = nvidiaDriver(state.hardware?.driverVersion)
+    if (driver >= 621) return { disabled: false, offHint: t('With driver {0}, the game often crashes while DLSS frame generation is on. In our crash reports, 617.42 crashes much less often.', driver.toFixed(2)) }
   }
   if (key === 'frame_generator') {
     if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to choose DLSS, FSR, or XeSS.') }
@@ -381,6 +444,19 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     return { disabled: true, offHint: t('Turn on HDR10 above to adjust this.') }
   }
   return { disabled: false }
+}
+
+// Where Auto is one of a controller setting's own choices, it is also its default.
+function isAutoDefault(def: Definition | undefined, value: string): boolean {
+  return value === 'auto' && def?.defaultDetail === 'auto' && def.key.startsWith('controller_')
+}
+
+/** What a setting nobody changed says: Auto, or for the controller's own Default. */
+function defaultChoiceLabel(def: Definition): string {
+  if (!def.defaultDetail || isAutoDefault(def, def.defaultDetail)) return t('Auto')
+  if (def.defaultDetail === 'match trigger strength') return t('Match trigger strength')
+  if (def.key === 'controller_speaker') return t('Default ({0})', t('Controller only'))
+  return t(def.key.startsWith('controller_') ? 'Default ({0})' : 'Auto ({0})', formatChoiceLabel(def.defaultDetail))
 }
 
 function formatChoiceLabel(value: string): string {
@@ -462,8 +538,8 @@ function formatSliderReadout(
 
 function defaultResolutionLabel(): string {
   const { console: profile, ultrawide } = state.config.launch
-  const { displayWidth: width, displayHeight: height } = state.hardware ?? {}
-  if (ultrawide && width && height && (width < 640 || width > 7680 || height < 360 || height > 4320)) {
+  const { displayWidth: width, displayHeight: height, fixedSize } = state.hardware ?? {}
+  if (ultrawide && !fixedSize && width && height && (width < 640 || width > 7680 || height < 360 || height > 4320)) {
     return t('Auto ({0})', 'uw-options.ini')
   }
   return t('Auto ({0})', formatChoiceLabel(outputSize(profile, 'default', state.hardware, ultrawide)))
@@ -471,9 +547,9 @@ function defaultResolutionLabel(): string {
 
 function renderAspectRatioRow(): string {
   const { console: profile, resolution, ultrawide } = state.config.launch
-  const { displayWidth: width, displayHeight: height } = state.hardware ?? {}
-  const iniAuto = ultrawide && !!width && !!height && (width < 640 || width > 7680 || height < 360 || height > 4320)
-  const aspect = !iniAuto && width && height
+  const { displayWidth: width, displayHeight: height, fixedSize } = state.hardware ?? {}
+  const iniAuto = ultrawide && !fixedSize && !!width && !!height && (width < 640 || width > 7680 || height < 360 || height > 4320)
+  const aspect = !iniAuto && ((width && height) || (ultrawide && fixedSize))
     ? resolutionAspect(outputSize(profile, 'default', state.hardware, ultrawide)) : undefined
   const current = resolutionAspect(resolution) ?? 'default'
   const auto = aspect ? t('Auto ({0})', aspect) : t('Auto')
@@ -497,10 +573,10 @@ function renderAspectRatioRow(): string {
 }
 
 function resolutionHints(size: string): string {
-  const { displayWidth: width, displayHeight: height } = state.hardware ?? {}
+  const { displayWidth: width, displayHeight: height, fixedSize } = state.hardware ?? {}
   if (!width || !height) return ''
   const { console: profile, ultrawide } = state.config.launch
-  if (size === 'default' && ultrawide && (width < 640 || width > 7680 || height < 360 || height > 4320)) return ''
+  if (size === 'default' && ultrawide && !fixedSize && (width < 640 || width > 7680 || height < 360 || height > 4320)) return ''
   const output = outputSize(profile, size, state.hardware, ultrawide)
   const [w, h] = output.split('x').map(Number)
   const picture = resolutionAspect(output)
@@ -546,6 +622,7 @@ function nativeAvailable(): boolean {
 // the effective fallback without silently overwriting the player's INI.
 function displayChoice(key: string): string {
   const value = settingValue(key)
+  if (isAutoDefault(state.definitions.get(key), value)) return 'default'
   return key === 'upscaler_mode' && value === 'native' && !nativeAvailable() ? 'quality' : value
 }
 
@@ -576,14 +653,20 @@ function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
 }
 
 function renderTitleSettingRow(def: Definition): string {
-  const decoration = def.key === 'decoration_resolution_shift' ? decorationResolution : undefined
+  const decoration = def.key === 'decoration_resolution_shift' ? decorationResolution
+    // As F10 has them.
+    : def.key === 'controller_speaker' ? { label: def.label, choices: { on: 'Controller only', both: 'Controller and main output' } as Values }
+    : undefined
   const label = decoration?.label ?? def.label
   const isRes = def.launchOnly && def.key === 'resolution'
   const current = isRes ? state.config.launch.resolution : displayChoice(def.key)
   const modified = isRes ? isLaunchModified('resolution') : isTitleModified(def.key)
   const dim = getFieldDimState(def.key)
   const id = 'setting-' + def.key
-  const desc = dim.disabled && dim.offHint ? dim.offHint
+  // An enabled row can carry a hint too, such as a saved preference that is paused.
+  const desc = dim.offHint ? dim.offHint
+    : def.key === 'first_person' && (settingValue('first_person_key') === 'off' || settingValue('panel_key') === 'f7')
+      ? 'Switches between first-person and third-person camera views.'
     : def.key === 'upscaler_mode' && isSeriesS() && !nativeAvailable()
       ? 'Series S DLAA requires DLSS and a resolution up to 2560×1440.'
       : friendlyDescriptions[def.key] ?? (def.advanced ? '' : def.description)
@@ -615,10 +698,11 @@ function renderTitleSettingRow(def: Definition): string {
     controlHtml = renderSegmentedHtml('setting', def.key, current, automaticSwitchOptions, dim.disabled)
   } else {
     cellClass += ' wide'
-    const defaultLabel = def.defaultDetail ? t('Auto ({0})', formatChoiceLabel(def.defaultDetail)) : t('Auto')
+    const defaultLabel = defaultChoiceLabel(def)
     const opts: [string, string][] = [
       ['default', defaultLabel],
-      ...def.choices.map(choice => [choice, decoration?.choices[choice] ?? formatChoiceLabel(choice)] as [string, string]),
+      ...def.choices.filter(choice => !isAutoDefault(def, choice))
+        .map(choice => [choice, decoration?.choices[choice] ?? formatChoiceLabel(choice)] as [string, string]),
     ]
     const attr = `data-setting="${esc(def.key)}"`
     controlHtml = `
@@ -720,16 +804,22 @@ function renderLaunchFieldRow(field: LaunchFieldMeta, customControl?: string): s
     )
   } else if (field.control === 'select' && field.choices) {
     cellClass += ' wide'
+    const options = field.key === 'gameDisplay' ? gameDisplayOptions()
+      : field.choices.map(([v, l]) => [v, launchChoiceLabel(l)])
     controlHtml = `
       <div class="select-wrap">
         <select id="${id}" class="select-native" data-option="${esc(field.key)}"${dim.disabled ? ' disabled' : ''}>
-          ${field.choices.map(([v, l]) => `<option value="${esc(v)}"${String(val) === v ? ' selected' : ''}>${esc(launchChoiceLabel(l))}</option>`).join('')}
+          ${options.map(([v, l]) => `<option value="${esc(v)}"${String(val) === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}
         </select>
         <span class="select-chevron">${icons.chevron}</span>
       </div>`
   } else if (field.control === 'toggle') {
-    const checked = Boolean(val) && !(field.key === 'useMfgUnlocker' && dim.disabled)
+    const checked = Boolean(val) && !(['useMfgUnlocker', 'resizableBar'].includes(field.key) && dim.disabled)
     controlHtml = renderSwitch('option', field.key, field.label, checked, dim.disabled)
+  } else if (field.control === 'text') {
+    cellClass += ' wide'
+    controlHtml = `<input id="${id}" class="input" type="text" data-option="${esc(field.key)}" dir="ltr"
+      value="${esc(val ?? '')}" placeholder="LARP_NAME=value" spellcheck="false" autocomplete="off"${dim.disabled ? ' disabled' : ''}>`
   } else {
     cellClass += field.key === 'mipBias' ? ' wide' : ' num-cell'
     controlHtml = `
@@ -814,6 +904,8 @@ function renderPathSettingRow(key: keyof Paths): string {
 
 function renderFieldByKey(key: string): string {
   if (key === 'aspectRatio') return renderAspectRatioRow()
+  // The Linux launcher cannot list displays.
+  if (key === 'gameDisplay' && state.config.linux) return ''
   const def = state.definitions.get(key)
   if (def) return renderTitleSettingRow(def)
   const lf = launchFields.find(f => f.key === key)
@@ -841,7 +933,12 @@ function replaceContent(host: HTMLElement, html: string | DocumentFragment): voi
 // Opening links and removing files require an explicit click on their own row.
 // Pagefile and DXR changes are reviewed one by one in their own preview.
 function isBulkSetupFix(check: SetupCheck): boolean {
-  return Boolean(check.fix) && !['gpu', 'driver', 'shaders', 'pagefile', 'dxr'].includes(check.id)
+  return Boolean(check.fix) && !['gpu', 'driver', 'shaders', 'shader-folder', 'pagefile', 'dxr'].includes(check.id)
+}
+
+// Shader files from an older release in the folder chosen in Settings.
+function shaderFolderIssue(): SetupCheck | undefined {
+  return state.setupChecks.find(check => check.id === 'shader-folder' && check.status === 'bad')
 }
 
 function focusPath(key: string): void {
@@ -888,6 +985,7 @@ export {
   runtimeNote,
   selectedFrameGenProvider,
   selectedRuntimes,
+  shaderFolderIssue,
   unlockerRelevant,
   settingValue,
   tx,

@@ -279,7 +279,9 @@ pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, ro
 /// its own (on the submitting thread that was 18% of its time with every
 /// 8th frame saved: a run's profile).
 fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    let Some(folder) = folder() else { return };
+    if folder().is_none() {
+        return;
+    }
     let step = if full_res() { 1 } else { 2 };
     let rows = match png_rows(width, height, pitch, rows, step, 4, |p| rgb8(p, bgra)) {
         Ok(rows) => rows,
@@ -288,6 +290,11 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
             return;
         }
     };
+    save_rows(name, rows);
+}
+
+fn save_rows(name: &str, rows: PngRows) {
+    let Some(folder) = folder() else { return };
     let path = folder.join(format!("{name}.png"));
     let write = move || {
         match rows.encode().and_then(|png| std::fs::write(&path, png).context("writing the PNG")) {
@@ -536,25 +543,162 @@ fn with_read_back<T>(
     }
 }
 
-/// Saves a frame read back by [`read_back`] (8-bit color only).
+/// The HDR10 luminance (nits) that becomes SDR reference white (linear 1.0)
+/// in a capture of an HDR10 swapchain (`Andbal23/RadeonVI`, GPL-3.0-or-later):
+/// about BT.2408's 203-nit HDR reference white, and the layer's default paper
+/// white on Linux.
+const CAPTURE_WHITE_NITS: f32 = 200.0;
+
+/// Where the capture tonemap's highlight shoulder starts (linear, white 1.0):
+/// below it a value is kept as it is, above it compressed towards 1.0.
+const CAPTURE_KNEE: f32 = 0.75;
+
+/// Linear BT.2020 to linear BT.709 (rows applied to a column r, g, b): the
+/// inverse of `crate::hdr`'s BT.709 to BT.2020 matrix (ITU-R BT.2087).
+const P2020_TO_P709: [[f32; 3]; 3] = [
+    [1.660_491, -0.587_641_1, -0.072_849_9],
+    [-0.124_550_5, 1.132_899_9, -0.008_349_4],
+    [-0.018_150_8, -0.100_578_9, 1.118_729_7],
+];
+
+/// BT.709 luminance weights.
+const LUMA_709: [f32; 3] = [0.2126, 0.7152, 0.0722];
+
+/// A 10-bit ST.2084 PQ sample `[0.0, 1.0]` as linear light relative to
+/// [`CAPTURE_WHITE_NITS`] (1.0 at reference white, 50.0 at 10,000 nits).
+fn pq_to_linear(v: f32) -> f32 {
+    const M1: f32 = 2610.0 / 16384.0;
+    const M2: f32 = (2523.0 / 4096.0) * 128.0;
+    const C1: f32 = 3424.0 / 4096.0;
+    const C2: f32 = (2413.0 / 4096.0) * 32.0;
+    const C3: f32 = (2392.0 / 4096.0) * 32.0;
+    let vp = v.clamp(0.0, 1.0).powf(1.0 / M2);
+    let num = (vp - C1).max(0.0);
+    let den = (C2 - C3 * vp).max(1e-6);
+    let nits = (num / den).powf(1.0 / M1) * 10000.0;
+    (nits / CAPTURE_WHITE_NITS).max(0.0)
+}
+
+/// 1,024-entry ST.2084 PQ -> linear (white 1.0) table for every 10-bit code,
+/// so that a 4K HDR10 capture needs no `powf()` per channel.
+fn pq_linear_lut() -> &'static [f32; 1024] {
+    static LUT: std::sync::OnceLock<[f32; 1024]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| std::array::from_fn(|i| pq_to_linear(i as f32 / 1023.0)))
+}
+
+/// The capture's tone curve on luminance: the identity up to
+/// [`CAPTURE_KNEE`], then a Reinhard shoulder with the same slope at the
+/// knee that approaches 1.0 and never reaches it (reference white 0.875,
+/// 1,000 nits 0.986, 10,000 nits 0.999), so highlights keep their gradation.
+fn tone_curve(y: f32) -> f32 {
+    if y <= CAPTURE_KNEE {
+        y
+    } else {
+        let room = 1.0 - CAPTURE_KNEE;
+        let over = (y - CAPTURE_KNEE) / room;
+        CAPTURE_KNEE + room * (over / (1.0 + over))
+    }
+}
+
+/// Linear BT.709 `rgb` (white 1.0, any brightness) tonemapped into
+/// `[0, 1]` without moving its hue: the colour is scaled by what
+/// [`tone_curve`] makes of its luminance; a channel that still passes 1.0
+/// (a bright saturated colour) is brought back by moving the colour towards
+/// the grey of the same luminance, which keeps both hue and luminance.
+fn tonemap_709(rgb: [f32; 3]) -> [f32; 3] {
+    let rgb = rgb.map(|c| if c.is_finite() { c.max(0.0) } else { 0.0 });
+    let y = LUMA_709[0] * rgb[0] + LUMA_709[1] * rgb[1] + LUMA_709[2] * rgb[2];
+    if y <= 0.0 {
+        return [0.0; 3];
+    }
+    let mapped = tone_curve(y);
+    let scaled = rgb.map(|c| c * (mapped / y));
+    let most = scaled[0].max(scaled[1]).max(scaled[2]);
+    if most <= 1.0 {
+        return scaled;
+    }
+    // `mapped` < 1 < `most` here.
+    let t = (1.0 - mapped) / (most - mapped);
+    scaled.map(|c| (mapped + (c - mapped) * t).clamp(0.0, 1.0))
+}
+
+/// The sRGB OETF (IEC 61966-2-1) of a linear `[0, 1]` value.
+fn srgb_oetf(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    if x <= 0.003_130_8 { 12.92 * x } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 }
+}
+
+/// Steps of [`srgb_lut`]: fine enough that consecutive entries are less than
+/// one 8-bit code apart (the OETF's steepest slope is 12.92).
+const SRGB_STEPS: usize = 4096;
+
+/// [`srgb_oetf`] as 8-bit codes for linear `i / (SRGB_STEPS - 1)`.
+fn srgb_lut() -> &'static [u8; SRGB_STEPS] {
+    static LUT: std::sync::OnceLock<[u8; SRGB_STEPS]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| std::array::from_fn(|i| (srgb_oetf(i as f32 / (SRGB_STEPS - 1) as f32) * 255.0 + 0.5) as u8))
+}
+
+/// A linear `[0, 1]` value as an 8-bit sRGB code, through [`srgb_lut`].
+#[inline]
+fn srgb_u8(lut: &[u8; SRGB_STEPS], x: f32) -> u8 {
+    lut[(x.clamp(0.0, 1.0) * (SRGB_STEPS - 1) as f32 + 0.5) as usize]
+}
+
+/// One HDR10 pixel (`R10G10B10A2_UNORM`: BT.2020 primaries, ST.2084 PQ) as
+/// 8-bit sRGB: PQ to linear light, BT.2020 to BT.709, [`tonemap_709`], the
+/// sRGB OETF.
+#[inline]
+fn hdr10_to_srgb(px: u32, pq: &[f32; 1024], srgb: &[u8; SRGB_STEPS]) -> [u8; 3] {
+    let rgb2020 = [pq[(px & 0x3FF) as usize], pq[((px >> 10) & 0x3FF) as usize], pq[((px >> 20) & 0x3FF) as usize]];
+    let m = &P2020_TO_P709;
+    let row = |r: &[f32; 3]| r[0] * rgb2020[0] + r[1] * rgb2020[1] + r[2] * rgb2020[2];
+    let rgb709 = [row(&m[0]), row(&m[1]), row(&m[2])];
+    tonemap_709(rgb709).map(|c| srgb_u8(srgb, c))
+}
+
+fn pack_pq10(width: u32, height: u32, pitch: usize, step: usize, rows: &[u8]) -> Result<PngRows> {
+    let (pq, srgb) = (pq_linear_lut(), srgb_lut());
+    png_rows(width, height, pitch, rows, step, 4, |p| {
+        hdr10_to_srgb(u32::from_le_bytes([p[0], p[1], p[2], p[3]]), pq, srgb)
+    })
+}
+
+/// Saves a frame read back by [`read_back`] (8-bit color and HDR10 `R10G10B10A2_UNORM`).
 pub(crate) fn save_read_back(
     frame: u64,
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
+    if folder().is_none() {
+        return;
+    }
     let f = footprint.Footprint;
-    let bgra = match f.Format {
-        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
-        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
+    let step = if full_res() { 1 } else { 2 };
+    let name = format!("frame-{frame}");
+    let result = match f.Format {
+        DXGI_FORMAT_R10G10B10A2_UNORM => with_read_back(buffer, footprint, 4, |width, height, pitch, rows| {
+            let png = pack_pq10(width, height, pitch, step, rows)?;
+            save_rows(&name, png);
+            Ok(())
+        }),
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => {
+            with_read_back(buffer, footprint, 4, |width, height, pitch, rows| {
+                save(frame, width, height, pitch, false, rows);
+                Ok(())
+            })
+        }
+        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {
+            with_read_back(buffer, footprint, 4, |width, height, pitch, rows| {
+                save(frame, width, height, pitch, true, rows);
+                Ok(())
+            })
+        }
         other => {
-            tracing::warn!(format = other.0, "capture: picture not saved; not 8-bit colour");
+            tracing::warn!(format = other.0, "capture: picture not saved; unsupported colour format");
             return;
         }
     };
-    if let Err(e) = with_read_back(buffer, footprint, 4, |width, height, pitch, rows| {
-        save(frame, width, height, pitch, bgra, rows);
-        Ok(())
-    }) {
+    if let Err(e) = result {
         tracing::debug!(error = %e, "capture: picture readback failed");
     }
 }
@@ -1750,6 +1894,123 @@ static LEVELS: std::sync::Mutex<std::collections::VecDeque<u8>> =
 pub(crate) fn recent_levels() -> Vec<u8> {
     let levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
     levels.iter().copied().collect()
+}
+
+#[cfg(test)]
+mod hdr10_capture_tests {
+    use super::*;
+
+    /// A 10-bit PQ code for `nits`.
+    fn pq_code(nits: f64) -> u32 {
+        (crate::hdr::pq_encode(nits) * 1023.0).round() as u32
+    }
+
+    /// One HDR10 pixel of these BT.2020 PQ codes, through [`pack_pq10`].
+    fn one_pixel(r: u32, g: u32, b: u32) -> [u8; 3] {
+        let px: u32 = r | g << 10 | b << 20 | 3 << 30;
+        let png = pack_pq10(1, 1, 4, 1, &px.to_le_bytes()).unwrap();
+        assert_eq!(png.raw.len(), 4);
+        assert_eq!(png.raw[0], 0, "PNG row filter byte");
+        [png.raw[1], png.raw[2], png.raw[3]]
+    }
+
+    #[test]
+    fn pq_linear_lut_matches_scalar_and_is_white_relative() {
+        let lut = pq_linear_lut();
+        for i in 0..1024usize {
+            assert_eq!(lut[i].to_bits(), pq_to_linear(i as f32 / 1023.0).to_bits(), "10-bit sample {i}");
+        }
+        assert_eq!(lut[0], 0.0);
+        assert!((lut[1023] - 10000.0 / CAPTURE_WHITE_NITS).abs() < 0.01);
+        let white = pq_to_linear(crate::hdr::pq_encode(f64::from(CAPTURE_WHITE_NITS)) as f32);
+        assert!((white - 1.0).abs() < 1e-3, "{white}");
+        assert!(lut.windows(2).all(|w| w[0] <= w[1]), "monotonic");
+    }
+
+    #[test]
+    fn bt2020_to_bt709_inverts_the_hdr_matrix_and_keeps_grey() {
+        const FORWARD: [[f32; 3]; 3] = [
+            [0.627_403_9, 0.329_283, 0.043_313_1],
+            [0.069_097_3, 0.919_540_4, 0.011_362_3],
+            [0.016_391_4, 0.088_013_3, 0.895_595_3],
+        ];
+        for i in 0..3 {
+            for j in 0..3 {
+                let v: f32 = (0..3).map(|k| P2020_TO_P709[i][k] * FORWARD[k][j]).sum();
+                let want = if i == j { 1.0 } else { 0.0 };
+                assert!((v - want).abs() < 1e-5, "[{i}][{j}] = {v}");
+            }
+            let sum: f32 = P2020_TO_P709[i].iter().sum();
+            assert!((sum - 1.0).abs() < 1e-5, "row {i} sums to {sum}");
+        }
+    }
+
+    #[test]
+    fn srgb_oetf_is_the_standard_curve() {
+        let lut = srgb_lut();
+        assert_eq!(srgb_u8(lut, 0.0), 0);
+        assert_eq!(srgb_u8(lut, 1.0), 255);
+        assert_eq!(srgb_u8(lut, 2.0), 255);
+        assert_eq!(srgb_u8(lut, 0.18), 118);
+        assert_eq!(srgb_u8(lut, 0.5), 188);
+        assert!((6..=7).contains(&srgb_u8(lut, 0.002)));
+        assert!(lut.windows(2).all(|w| w[1] - w[0] <= 1));
+    }
+
+    #[test]
+    fn tonemap_keeps_shadows_and_midtones_and_compresses_highlights() {
+        for y in [0.0f32, 0.01, 0.18, 0.5, CAPTURE_KNEE] {
+            assert_eq!(tonemap_709([y; 3]), [y; 3]);
+        }
+        let mut last = CAPTURE_KNEE;
+        for y in [0.8f32, 1.0, 2.0, 5.0, 50.0] {
+            let [v, ..] = tonemap_709([y; 3]);
+            assert!(v > last && v <= 1.0, "{y} -> {v}");
+            last = v;
+        }
+        assert!((tone_curve(CAPTURE_KNEE + 1e-4) - CAPTURE_KNEE).abs() < 2e-4);
+        assert_eq!(tonemap_709([-1.0, f32::NAN, f32::INFINITY]), [0.0; 3]);
+    }
+
+    #[test]
+    fn tonemap_keeps_hue_and_luminance_of_bright_saturated_colours() {
+        let rgb = [3.0f32, 1.5, 0.25];
+        let out = tonemap_709(rgb);
+        assert!(out.iter().all(|c| (0.0..=1.0).contains(c)), "{out:?}");
+        assert!(out[0] > out[1] && out[1] > out[2], "{out:?}");
+        let hue = |c: [f32; 3]| (c[0] - c[1]) / (c[0] - c[2]);
+        assert!((hue(out) - hue(rgb)).abs() < 1e-4, "{} vs {}", hue(out), hue(rgb));
+        let y = |c: [f32; 3]| LUMA_709[0] * c[0] + LUMA_709[1] * c[1] + LUMA_709[2] * c[2];
+        assert!((y(out) - tone_curve(y(rgb))).abs() < 1e-4);
+    }
+
+    #[test]
+    fn pack_pq10_converts_bt2020_pq_to_srgb() {
+        assert_eq!(one_pixel(0, 0, 0), [0, 0, 0]);
+        let grey = pq_code(0.18 * f64::from(CAPTURE_WHITE_NITS));
+        let [r, g, b] = one_pixel(grey, grey, grey);
+        assert!(r == g && g == b, "{r} {g} {b}");
+        assert!((116..=120).contains(&r), "18% grey -> {r}");
+        let white = pq_code(f64::from(CAPTURE_WHITE_NITS));
+        let [w, ..] = one_pixel(white, white, white);
+        assert!((235..252).contains(&w), "reference white -> {w}");
+        let peak = pq_code(4000.0);
+        assert!(one_pixel(peak, peak, peak)[0] >= 254);
+        let word = crate::hdr::pq_word([255, 0, 0], CAPTURE_WHITE_NITS * 0.5);
+        let [r, g, b] = one_pixel(word & 0x3FF, (word >> 10) & 0x3FF, (word >> 20) & 0x3FF);
+        assert!(r > 150 && g < 20 && b < 20, "{r} {g} {b}");
+    }
+
+    #[test]
+    fn pack_pq10_half_res_takes_every_second_pixel() {
+        let white = pq_code(f64::from(CAPTURE_WHITE_NITS));
+        let px = |c: u32| (c | c << 10 | c << 20 | 3 << 30).to_le_bytes();
+        let rows: Vec<u8> = [px(white), px(0), px(0), px(0)].concat();
+        let png = pack_pq10(2, 2, 8, 2, &rows).unwrap();
+        assert_eq!(png.raw.len(), 4);
+        assert!(png.raw[1] > 200 && png.raw[1] == png.raw[2] && png.raw[2] == png.raw[3]);
+        assert!(png.encode().unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
 }
 
 #[cfg(test)]

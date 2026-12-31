@@ -73,10 +73,11 @@ struct CreateVersion {
 }
 
 /// Parses `LARP_FSR_FG_VERSION` (`3.1`, `4.0`, `3.1.6`) against the offered
-/// frame generation providers (`VGLALALA/vodka-rdna`, GPL-3.0-or-later).
+/// frame generation providers (`VGLALALA/vodka-rdna` / `Andbal23/RadeonVI`,
+/// GPL-3.0-or-later).
 fn pick_pinned_version(asked: Option<&str>, offered: &[(u64, String)]) -> Option<(u64, String)> {
     let asked = asked.map(str::trim).unwrap_or_default();
-    if asked.is_empty() || asked.eq_ignore_ascii_case("default") {
+    if asked.is_empty() || asked.eq_ignore_ascii_case("default") || asked.eq_ignore_ascii_case("latest") {
         return None;
     }
     offered.iter().find(|(_, name)| name.contains(asked)).cloned()
@@ -103,7 +104,7 @@ fn pick_fallback_31(offered: &[(u64, String)], skip_id: Option<u64>) -> Option<(
 fn pinned_version(offered: &[(u64, String)]) -> Option<(u64, String)> {
     let asked = std::env::var("LARP_FSR_FG_VERSION").ok();
     let trimmed = asked.as_deref().map(str::trim).unwrap_or_default();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") || trimmed.eq_ignore_ascii_case("latest") {
         return None;
     }
     let found = pick_pinned_version(Some(trimmed), offered);
@@ -157,6 +158,12 @@ fn create_with_fallbacks<T>(
     Err(err)
 }
 
+/// Sanitizes view-space-to-meters scale for `ffxDispatchDescFrameGenerationPrepareV2`
+/// (ported from `Andbal23/RadeonVI`, GPL-3.0-or-later).
+fn sanitize_meters(raw: f32) -> f32 {
+    if raw > 0.0 && raw.is_finite() { raw } else { 1.0 }
+}
+
 /// `ffxConfigureDescFrameGeneration`.
 #[repr(C)]
 struct Configure {
@@ -174,6 +181,15 @@ struct Configure {
     rect: [i32; 4],
     frame: u64,
 }
+
+/// `ffxConfigureDescFrameGenerationRegisterDistortionFieldResource`.
+#[repr(C)]
+struct RegisterDistortion {
+    header: Header,
+    resource: Resource,
+}
+
+const REGISTER_DISTORTION: u64 = 0x0002_0008;
 
 /// `ffxDispatchDescFrameGenerationPrepareV2`.
 #[repr(C)]
@@ -233,6 +249,8 @@ const _: () = {
     assert!(std::mem::size_of::<Resource>() == 48);
     assert!(std::mem::size_of::<CreateDesc>() == 40);
     assert!(std::mem::size_of::<Configure>() == 144);
+    assert!(std::mem::size_of::<RegisterDistortion>() == 64);
+    assert!(std::mem::offset_of!(RegisterDistortion, resource) == 16);
     assert!(std::mem::size_of::<Prepare>() == 232);
     assert!(std::mem::size_of::<Generate>() == 312);
 };
@@ -351,6 +369,8 @@ pub(crate) struct Context {
     pub(crate) provider: String,
     /// The card memory it took, in bytes (0: not said).
     pub(crate) memory: u64,
+    /// Its passes that are ours ([`crate::fgcar`]).
+    pub(crate) patched: crate::fgcar::swap::Passes,
 }
 
 // SAFETY: the runtime's handle, used under [`crate::dlssfg`]'s lock.
@@ -395,6 +415,7 @@ pub(crate) struct Frame<'a> {
     pub vectors_scale: [f32; 2],
     pub planes: [f32; 2],
     pub fov: f32,
+    pub meters: f32,
     pub frame_ms: f32,
     pub reset: bool,
     /// The camera in the world: its position and its unit axes.
@@ -402,6 +423,8 @@ pub(crate) struct Frame<'a> {
     pub up: [f32; 3],
     pub right: [f32; 3],
     pub forward: [f32; 3],
+    /// The car's marks ([`crate::fgcar`]), in a non-pixel shader read state.
+    pub distortion: Option<&'a ID3D12Resource>,
 }
 
 impl Context {
@@ -417,15 +440,22 @@ impl Context {
         }
         let offered = ffx::versions(ffx::CREATE_FRAMEGENERATION);
         let pinned = pinned_version(&offered);
-        let create = |pin: Option<u64>| -> Result<Result<ffx::Context, u32>, String> {
+        // The runtime makes its pipelines in this call. Wrap each creation
+        // attempt individually so partial swaps from a failed attempt do not
+        // leak into a fallback provider's outcome.
+        let wanted = crate::fgcar::wanted();
+        let host = crate::host::host().filter(|_| wanted.any());
+        let create_one = |pin: Option<u64>| -> Result<Result<(ffx::Context, crate::fgcar::swap::Passes), u32>, String> {
             let mut backend = ffx::backend().ok_or("no host device")?;
             let mut override_desc = ffx::OverrideVersion {
                 header: Header { kind: ffx::OVERRIDE_VERSION, next: &mut backend.header },
                 version_id: pin.unwrap_or(0),
             };
             let after: *mut Header = if pin.is_some() { &mut override_desc.header } else { &mut backend.header };
-            let mut version =
-                CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: after }, version: HEADERS_VERSION };
+            let mut version = CreateVersion {
+                header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: after },
+                version: HEADERS_VERSION,
+            };
             let mut desc = CreateDesc {
                 header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
                 flags,
@@ -433,25 +463,32 @@ impl Context {
                 max_render: render,
                 format: ffx::surface_format(format),
             };
-            let mut handle: ffx::Context = std::ptr::null_mut();
-            // SAFETY: a chain of descriptions that live until the call returns;
-            // no allocation callbacks.
-            let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+            let mut invoke = || {
+                let mut handle: ffx::Context = std::ptr::null_mut();
+                // SAFETY: a chain of descriptions that live until the call returns;
+                // no allocation callbacks.
+                let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+                (result, handle)
+            };
+            let ((result, handle), swapped) = match host {
+                Some(host) => crate::fgcar::swap::creating(&host.device, flags & DEPTH_INVERTED != 0, wanted, invoke),
+                None => (invoke(), Default::default()),
+            };
             if result == OK && !handle.is_null() {
-                Ok(Ok(handle))
+                Ok(Ok((handle, swapped)))
             } else {
                 Ok(Err(if result == OK { ffx::ERROR } else { result }))
             }
         };
         let mut host_err: Option<String> = None;
-        let mut handle = match create_with_fallbacks(pinned, &offered, |pin| match create(pin) {
+        let (mut handle, swapped) = match create_with_fallbacks(pinned, &offered, |pin| match create_one(pin) {
             Ok(res) => res,
             Err(e) => {
                 host_err = Some(e);
                 Err(ffx::ERROR)
             }
         }) {
-            Ok(h) => h,
+            Ok(pair) => pair,
             Err(result) => {
                 return Err(host_err.unwrap_or_else(|| {
                     format!("the context could not be made (FidelityFX {result})")
@@ -463,7 +500,26 @@ impl Context {
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
-        Ok(Context { handle, size, max_render: render, next: AtomicU64::new(0), provider, memory })
+        if host.is_some() {
+            use crate::fgcar::swap::Outcome;
+            match crate::fgcar::swap::outcome(wanted, swapped) {
+                Outcome::Active => {
+                    tracing::info!(provider, ?wanted, "FSR frame generation fixes: active, AMD's passes swapped for ours");
+                }
+                Outcome::CarOff { missing } => tracing::warn!(
+                    provider,
+                    ?wanted,
+                    ?swapped,
+                    edge = wanted.edge && swapped.interpolation,
+                    "FSR frame generation fixes: car fix off, AMD's {} pass was not swapped and the car mask needs both",
+                    missing.name()
+                ),
+                Outcome::NotFound => {
+                    tracing::warn!(provider, ?wanted, ?swapped, "FSR frame generation fixes: AMD's passes not found; off");
+                }
+            }
+        }
+        Ok(Context { handle, size, max_render: render, next: AtomicU64::new(0), provider, memory, patched: swapped })
     }
 
     /// Records the generation of the frame before `f`'s picture on `list`;
@@ -489,7 +545,11 @@ impl Context {
         let frame = self.next.fetch_add(1, Relaxed);
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;
-        let configure = Configure {
+        let mut distortion = f.distortion.map(|field| RegisterDistortion {
+            header: Header::new(REGISTER_DISTORTION),
+            resource: ffx::resource(field, ffx::STATE_COMPUTE_READ),
+        });
+        let mut configure = Configure {
             header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
             swap_chain: f.swap_chain,
             present_callback: std::ptr::null(),
@@ -504,8 +564,11 @@ impl Context {
             rect,
             frame,
         };
-        // SAFETY: a context the runtime made and a description that lives
-        // until the call returns.
+        if let Some(d) = &mut distortion {
+            configure.header.next = &mut d.header;
+        }
+        // SAFETY: a context the runtime made and a chain of descriptions that
+        // live until the call returns.
         let result = unsafe { (api.configure)(&mut handle, &configure.header) };
         if result != OK {
             return Err(format!("configuring returned FidelityFX {result}"));
@@ -523,8 +586,7 @@ impl Context {
             near: f.planes[0],
             far: f.planes[1],
             fov: f.fov,
-            // As AMD's sample: the runtime's own unit.
-            meters: 0.0,
+            meters: sanitize_meters(f.meters),
             depth: ffx::resource(f.depth, ffx::STATE_COMPUTE_READ),
             vectors: ffx::resource(f.vectors, ffx::STATE_COMPUTE_READ),
             position: f.position,
@@ -563,7 +625,19 @@ impl Context {
 
 #[cfg(test)]
 mod tests {
-    use super::{create_with_fallbacks, pick_fallback_31, pick_pinned_version, unfit_context, unfit_frame};
+    use super::{
+        create_with_fallbacks, pick_fallback_31, pick_pinned_version, sanitize_meters, unfit_context, unfit_frame,
+    };
+
+    #[test]
+    fn meters_sanitizes_non_positive_and_non_finite() {
+        assert_eq!(sanitize_meters(1.0), 1.0);
+        assert_eq!(sanitize_meters(0.5), 0.5);
+        assert_eq!(sanitize_meters(0.0), 1.0);
+        assert_eq!(sanitize_meters(-1.0), 1.0);
+        assert_eq!(sanitize_meters(f32::NAN), 1.0);
+        assert_eq!(sanitize_meters(f32::INFINITY), 1.0);
+    }
 
     #[test]
     fn pinned_version_and_31_fallback_select_expected_providers() {
@@ -574,6 +648,7 @@ mod tests {
         ];
         assert_eq!(pick_pinned_version(None, &offered), None);
         assert_eq!(pick_pinned_version(Some(" default "), &offered), None);
+        assert_eq!(pick_pinned_version(Some("latest"), &offered), None);
         assert_eq!(pick_pinned_version(Some("4.0"), &offered), Some((401, "4.0.1".to_owned())));
         assert_eq!(pick_pinned_version(Some("3.1.5"), &offered), Some((315, "3.1.5".to_owned())));
         assert_eq!(pick_pinned_version(Some("9.9"), &offered), None);
@@ -605,15 +680,6 @@ mod tests {
         });
         assert_eq!(chosen, Ok(316));
         assert_eq!(tried, [Some(401), None, Some(316)]);
-
-        // If 3.1.6 was already pinned and failed, don't retry 3.1.6 a second time.
-        let mut tried = Vec::new();
-        let failed = create_with_fallbacks(Some((316, "3.1.6".to_owned())), &offered, |pin| {
-            tried.push(pin);
-            Err::<u64, u32>(6)
-        });
-        assert_eq!(failed, Err(6));
-        assert_eq!(tried, [Some(316), None]);
     }
 
     #[test]

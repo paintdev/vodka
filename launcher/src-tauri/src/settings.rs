@@ -25,6 +25,7 @@ pub struct Definition {
     default_detail: Option<&'static str>,
     advanced: bool,
     launch_only: bool,
+    in_profiles: bool,
 }
 
 fn launcher_settings() -> impl Iterator<Item = &'static title::Setting> {
@@ -38,9 +39,10 @@ pub fn definitions() -> Vec<Definition> {
             label: def.label,
             description: def.about,
             choices: def.choices.iter().map(|choice| choice.text).collect(),
-            default_detail: def.target.layer_default(),
+            default_detail: def.layer_default(),
             advanced: def.page == Page::Untested,
             launch_only: def.at_launch(),
+            in_profiles: def.in_profiles(),
         })
         .collect()
 }
@@ -236,6 +238,13 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
         ensure!(valid_choice(def, value), "Invalid value for {}", def.label);
     }
 
+    if changes.contains_key("menu_key") || changes.contains_key("panel_key") {
+        let mut values = parse(text);
+        values.extend(changes.clone());
+        if let Some(menu) = values.get("menu_key").filter(|v| v.as_str() != DEFAULT) {
+            ensure!(values.get("panel_key") != Some(menu), "That key is already in use.");
+        }
+    }
     let source = text.trim_start_matches('\u{feff}');
     let bom = &text[..text.len() - source.len()];
     let newline = if source.contains("\r\n") || source.is_empty() {
@@ -304,7 +313,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
         }
     }
 
-    for (page, section) in [(Page::Picture, "picture"), (Page::Untested, "untested")] {
+    for (page, section) in [(Page::Picture, "picture"), (Page::Controller, "controller"), (Page::Untested, "untested")] {
         let additions: Vec<_> = launcher_settings()
             .filter_map(|def| {
                 let value = changes.get(def.key)?;
@@ -344,13 +353,32 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
     Ok(format!("{bom}{}{newline}", out.join(newline)))
 }
 
+/// Whether profiles carry the setting of this key: see `Setting::in_profiles`.
+pub(crate) fn in_profiles(key: &str) -> bool {
+    SETTINGS.iter().find(|def| def.key == key).is_none_or(|def| def.in_profiles())
+}
+
 pub(crate) fn apply_profile(text: &str, values: &Values) -> Result<String> {
     let mut changes: Values = launcher_settings()
-        .filter(|def| !def.at_launch())
+        .filter(|def| !def.at_launch() && def.in_profiles())
         .map(|def| (def.key.to_owned(), DEFAULT.to_owned()))
         .collect();
-    changes.extend(values.clone());
+    changes.extend(values.iter().filter(|(key, _)| in_profiles(key)).map(|(key, value)| (key.clone(), value.clone())));
     rewrite(text, &changes)
+}
+
+/// A manually supplied mode, including explicit default, wins over the old switch.
+pub(crate) fn migrate_overlay(data_dir: &Path) -> Result<()> {
+    let path = path(data_dir);
+    let before = read_optional(&path)?;
+    if before.trim_start_matches('\u{feff}').lines().filter_map(entry).any(|(k, _)| k == "perf_overlay") {
+        return Ok(());
+    }
+    let after = rewrite(&before, &Values::from([("perf_overlay".into(), "full".into())]))?;
+    persist_staged(stage_write(&path, after.as_bytes())?, &path, || {
+        ensure!(read_optional(&path)? == before, "Settings changed during migration");
+        Ok(())
+    })
 }
 
 pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
@@ -393,6 +421,16 @@ fn save_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_is_told_which_settings_profiles_carry() {
+        let told = serde_json::to_value(definitions()).unwrap();
+        let of = |key: &str| told.as_array().unwrap().iter().find(|def| def["key"] == key).unwrap()["inProfiles"].clone();
+        assert_eq!((of("frame_rate"), of("controller_speaker"), of("controller_remap_cross")), (true.into(), false.into(), false.into()));
+        for def in told.as_array().unwrap() {
+            assert_eq!(def["inProfiles"], in_profiles(def["key"].as_str().unwrap()), "{}", def["key"]);
+        }
+    }
 
     #[test]
     fn reads_and_rewrites_bom_prefixed_first_ini_key() {
@@ -496,6 +534,63 @@ mod tests {
     }
 
     #[test]
+    fn shortcuts_refuse_both_collision_directions_and_an_empty_menu() {
+        for (key, value, before) in [
+            ("menu_key", "f1", "panel_key = F1"),
+            ("panel_key", "f1", "menu_key = F1"),
+            ("menu_key", "off", ""),
+        ] {
+            assert!(rewrite(before, &Values::from([(key.into(), value.into())])).is_err());
+        }
+        let values = Values::from([
+            ("menu_key".into(), "f1".into()), ("panel_key".into(), "f2".into()),
+            ("first_person_key".into(), "off".into()),
+        ]);
+        assert_eq!(parse(&rewrite("", &values).unwrap()), values);
+    }
+
+    #[test]
+    fn overlay_position_and_opacity_round_trip_in_picture_settings() {
+        let defs = definitions();
+        let position = defs.iter().find(|d| d.key == "panel_position").unwrap();
+        assert_eq!(position.default_detail, Some("top-left"));
+        assert_eq!(position.choices, ["top-left", "top-right", "bottom-left", "bottom-right", "top-center", "bottom-center"]);
+        assert!(!position.advanced && !position.launch_only);
+        let opacity = defs.iter().find(|d| d.key == "overlay_opacity").unwrap();
+        assert_eq!(opacity.default_detail, Some("80%"));
+        assert_eq!(opacity.choices, (40..=100).step_by(5).map(|n| format!("{n}%")).collect::<Vec<_>>());
+        assert!(!opacity.advanced && !opacity.launch_only);
+
+        let edit = |key: &str, value: &str| Values::from([(key.into(), value.into())]);
+        let position_saved = rewrite("", &edit("panel_position", "bottom-right")).unwrap();
+        assert!(position_saved.starts_with("[picture]"));
+        assert_eq!(parse(&position_saved)["panel_position"], "bottom-right");
+        let opacity_saved = rewrite(&position_saved, &edit("overlay_opacity", "65%")).unwrap();
+        assert_eq!(parse(&opacity_saved)["overlay_opacity"], "65%");
+        assert_eq!(parse(&rewrite(&opacity_saved, &edit("overlay_opacity", DEFAULT)).unwrap())["panel_position"], "bottom-right");
+        assert!(rewrite("", &edit("panel_position", "middle")).is_err());
+        assert!(rewrite("", &edit("overlay_opacity", "42%")).is_err());
+
+        // F10-edited files keep their saved values through the launcher's reader.
+        let text = "[picture]\npanel_position = top-right\noverlay_opacity = 55%\n";
+        let loaded = parse(text);
+        assert_eq!(loaded["panel_position"], "top-right");
+        assert_eq!(loaded["overlay_opacity"], "55%");
+    }
+
+    #[test]
+    fn percent_choice_maps_to_f10_text_and_numeric_values() {
+        let def = defs_by_key("overlay_opacity");
+        assert_eq!(def.choice_index("80%"), Some(8));
+        assert_eq!(def.choice_index("0.8"), Some(8));
+        assert_eq!(def.choices[8].value, 0.80);
+    }
+
+    fn defs_by_key(key: &str) -> title::Setting {
+        *SETTINGS.iter().find(|d| d.key == key).unwrap()
+    }
+
+    #[test]
     fn panel_key_shares_the_runtime_choices_and_reserves_f10() {
         let def = definitions().into_iter().find(|d| d.key == "panel_key").unwrap();
         assert_eq!(def.default_detail, Some("f9"));
@@ -573,6 +668,24 @@ mod tests {
         for (key, invalid) in [(warp, "boost"), (scale, "20%")] {
             assert!(rewrite("", &Values::from([(key.into(), invalid.into())])).is_err());
         }
+    }
+
+    #[test]
+    fn controller_buttons_are_saved_in_their_own_section() {
+        let key = "controller_remap_cross";
+        let edge = "controller_edge_left_paddle";
+        for name in [key, edge] {
+            let def = definitions().into_iter().find(|d| d.key == name).unwrap();
+            assert!(!def.advanced && !def.launch_only, "{name}");
+        }
+        let changes = Values::from([(key.into(), "triangle / Y".into()), (edge.into(), "cross".into())]);
+        let text = rewrite("[picture]\nframe_rate = 120\n", &changes).unwrap();
+        let (picture, controller) = text.split_once("[controller]").unwrap();
+        assert!(picture.starts_with("[picture]\nframe_rate = 120\n") && !picture.contains("controller_"), "{text}");
+        assert!(controller.contains("controller_remap_cross = triangle / Y") && controller.contains("controller_edge_left_paddle = cross"));
+        assert_eq!(parse(&text)[key], "triangle / Y");
+        let reset = rewrite(&text, &Values::from([(key.into(), DEFAULT.into())])).unwrap();
+        assert!(!parse(&reset).contains_key(key) && parse(&reset)[edge] == "cross");
     }
 
     #[test]

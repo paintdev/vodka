@@ -12,9 +12,9 @@
 mod options;
 mod patches;
 mod sys;
-mod tiles;
 mod window;
 
+pub use patches::enable_ui_plane;
 use std::path::PathBuf;
 
 use sys::{SetEnvironmentVariableW, wide};
@@ -51,7 +51,36 @@ fn resolve_options(custom: Option<(u32, u32)>, ini: impl FnOnce() -> options::Op
 /// title's folder, for the version check (its `MicrosoftGame.Config`).
 /// Call once, before the title is mapped.
 pub fn start(dir: PathBuf, game_dir: Option<PathBuf>) -> Started {
-    start_at(dir, game_dir, None)
+    start_at(dir, game_dir, None, || None)
+}
+
+fn setup_options(
+    dir: PathBuf,
+    game_dir: Option<PathBuf>,
+    custom: Option<(u32, u32)>,
+    screen: impl FnOnce() -> Option<(u32, u32)>,
+) -> (options::Options, Option<(u32, u32)>, PathBuf) {
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = sys::DIR.set(dir.clone());
+    if let Some(game) = game_dir
+        && std::env::var_os("VICTORY_GAME_DIR").is_none()
+    {
+        set_env("VICTORY_GAME_DIR", &game.to_string_lossy());
+    }
+    patches::restore_exe();
+    let o = resolve_options(custom, || options::options(screen()));
+    let ui = patches::ui_size(&o);
+    if o.disable_upscaling != options::DisableUpscaling::Off {
+        set_env("VICTORY_RENDER_SCALE", "1");
+    }
+    if o.borderless != options::Borderless::Off {
+        let (mode, res) = (o.borderless, o.res);
+        std::thread::Builder::new()
+            .name("ultrawide-window".into())
+            .spawn(move || window::borderless_watcher(mode, res))
+            .ok();
+    }
+    (o, ui, dir.join("uw-options.ini"))
 }
 
 /// [`start`] uses VODKA's pools where they cover the ini settings. With
@@ -63,35 +92,62 @@ pub fn start(dir: PathBuf, game_dir: Option<PathBuf>) -> Started {
 /// `uw-options.ini` is then neither read nor made, and the back-buffer
 /// block, the render-target heaps and the page pool are left to VODKA
 /// ([`options::Options::hosted`]).
-pub fn start_at(dir: PathBuf, game_dir: Option<PathBuf>, custom: Option<(u32, u32)>) -> Started {
-    let _ = std::fs::create_dir_all(&dir);
-    let _ = sys::DIR.set(dir.clone());
-    if let Some(game) = game_dir
-        && std::env::var_os("VICTORY_GAME_DIR").is_none()
-    {
-        set_env("VICTORY_GAME_DIR", &game.to_string_lossy());
-    }
-    patches::restore_exe();
-    let o = resolve_options(custom, options::options);
-    let ui = patches::ui_size(&o);
-    if o.disable_upscaling != options::DisableUpscaling::Off {
-        set_env("VICTORY_RENDER_SCALE", "1");
-    }
+///
+/// `screen` answers the physical size of the display the game opens on, for
+/// `auto_res`; with `None` that is the primary one.
+///
+/// Preserves standalone background polling (`ultrawide-patcher` thread) for
+/// external callers; VODKA's own host uses [`prepare_at`] + [`apply_and_settle`]
+/// so ultrawide patching never races `larp_loader::load` or `run.rs` hooks.
+pub fn start_at(
+    dir: PathBuf,
+    game_dir: Option<PathBuf>,
+    custom: Option<(u32, u32)>,
+    screen: impl FnOnce() -> Option<(u32, u32)>,
+) -> Started {
+    let (o, ui, ini) = setup_options(dir, game_dir, custom, screen);
     let patching = patches::wanted(&o) && {
+        patches::arm();
         let o2 = o.clone();
         std::thread::Builder::new()
             .name("ultrawide-patcher".into())
             .spawn(move || patches::memory_patcher(o2))
             .is_ok()
     };
-    if o.borderless != options::Borderless::Off {
-        let (mode, res) = (o.borderless, o.res);
-        std::thread::Builder::new()
-            .name("ultrawide-window".into())
-            .spawn(move || window::borderless_watcher(mode, res))
-            .ok();
+    Started { res: o.res, ui, hosted: o.hosted, patching, ini }
+}
+
+/// Like [`start_at`], but holds memory patching back until the host calls
+/// [`apply_and_settle`] synchronously on the mapped title image base, avoiding
+/// concurrent `VirtualProtect` races with `larp_loader::load` (`tls::redirect`,
+/// `patch_clzero_loops`), `subrender::recording_threads`, and `run.rs` hooks.
+pub fn prepare_at(
+    dir: PathBuf,
+    game_dir: Option<PathBuf>,
+    custom: Option<(u32, u32)>,
+    screen: impl FnOnce() -> Option<(u32, u32)>,
+) -> Started {
+    let (o, ui, ini) = setup_options(dir, game_dir, custom, screen);
+    let patching = patches::wanted(&o);
+    if patching {
+        patches::set_pending(o.clone());
     }
-    Started { res: o.res, ui, hosted: o.hosted, patching, ini: dir.join("uw-options.ini") }
+    Started { res: o.res, ui, hosted: o.hosted, patching, ini }
+}
+
+/// Synchronously applies any patches prepared by [`prepare_at`] to `base` and
+/// settles [`patches::GATE`]. Safe to call multiple times: subsequent calls
+/// return the settled result immediately. Returns `false` if ultrawide patching
+/// was not requested or did not match `base`.
+pub fn apply_and_settle(base: usize) -> bool {
+    if let Some(o) = patches::take_pending() {
+        patches::apply_to_image(base, &o);
+        return patches::GATE.settle();
+    }
+    if patches::is_armed() {
+        return patches::GATE.settle();
+    }
+    false
 }
 
 /// VODKA: whether the patches [`start_at`] asked for are in the game, for

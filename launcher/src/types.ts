@@ -15,9 +15,10 @@ export type Language =
   | 'tr'
   | 'ja'
   | 'ko'
+  | 'vi'
 export type Tab = 'Play' | 'Settings' | 'Benchmark' | 'Saves' | 'Mods' | 'System' | 'Logs'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
-export type SettingsTab = 'graphics' | 'display' | 'controls' | 'game' | 'launcher' | 'advanced' | 'experimental' | 'keybinds' | 'version'
+export type SettingsTab = 'graphics' | 'display' | 'controls' | 'game' | 'launcher' | 'advanced' | 'experimental' | 'keybinds' | 'buttons' | 'version'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
 export type AutoCenterMode = 'auto' | 'off' | 'on'
@@ -37,6 +38,8 @@ export interface Paths {
 
 export interface LaunchOptions {
   console: string
+  renderer: 'normal' | 'native'
+  resizableBar: boolean
   resolution: string
   skipIntro: boolean
   streamBudget: number | null
@@ -45,13 +48,13 @@ export interface LaunchOptions {
   ultimateEdition: boolean
   viceCityPack: boolean
   dlssPreset: string
+  rrPreset: string
   dlssInt8: string
   rt: string
   mipBias: number | null
   subrenderWorkers: number
   lazyPipelines: boolean
   prepareMode: 'full' | 'balanced' | 'fast'
-  perfOverlay: boolean
   hidePipelineBanner: boolean
   autoMinimize: boolean
   autoRuntimes: boolean
@@ -62,9 +65,11 @@ export interface LaunchOptions {
   allowTearing: boolean
   vsync: boolean
   asyncCompute: boolean
+  steadierSound: boolean
   weatherFix: boolean
   rainFix: boolean
   gpuCrashDiagnostics: boolean
+  gpuCrashAuto: boolean
   dsInput: 'auto' | 'native' | 'sdl'
   dsTriggers: boolean
   dsTriggerStrength: string
@@ -73,6 +78,11 @@ export interface LaunchOptions {
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
   mfgUnlocker: string
+  /** 'last', 'primary' or the id of a display. */
+  gameDisplay: string
+  gameDisplayName: string
+  /** More LARP_* variables, `NAME=value` with `;` between them. */
+  customEnv: string
 }
 
 export interface Theme {
@@ -135,6 +145,8 @@ export interface Definition {
   defaultDetail: string | null
   advanced: boolean
   launchOnly: boolean
+  /** Whether profiles carry it; the controller's settings stay on this PC. */
+  inProfiles: boolean
 }
 
 export interface CoreMismatch {
@@ -161,6 +173,8 @@ export interface Bootstrap {
   singleKeyActions: string[]
   definitions: Definition[]
   notice: string | null
+  /** This build knows where to send crash reports. */
+  reports?: boolean
 }
 
 export interface UpdateInfo {
@@ -183,13 +197,28 @@ export interface UpdateProgress {
   total: number | null
 }
 
+export interface GameDisplay {
+  id: string
+  device: string
+  name: string
+  width: number
+  height: number
+  primary: boolean
+  number: number
+}
+
 export interface Hardware {
+  /** Of the display the game opens on. */
   displayWidth?: number
   displayHeight?: number
+  /** Set in uw-options.ini. Ultrawide uses it on any display. */
+  fixedSize?: [number, number]
   arch: 'turing' | 'ampere' | 'ada' | 'blackwell' | 'rdna2' | 'rdna3' | 'rdna4' | 'arc' | 'unknown'
   gpu: string | null
   vendorId: number | null
   vramBytes: number | null
+  /** Absent where it is not known. */
+  resizableBar?: boolean
   driverVersion?: string
   additionalAdapters?: { gpu: string, vramBytes: number, driverVersion?: string }[]
   logicalCores: number
@@ -253,6 +282,8 @@ export interface Bindings {
   prompts: PromptStyle
   keyboardDriving: boolean
   vehicleAutoCenter: AutoCenterMode
+  /** bindings.ini `GasRiseMs`: milliseconds for held keyboard gas to reach full throttle; 0 is off. */
+  gasRiseMs: number
   nativeActions: boolean
   aircraftBumperYaw: boolean
   aircraftTenkeyless: boolean
@@ -317,6 +348,12 @@ export interface SetupOutcome {
 export interface SaveSource {
   dataDir: string
   label: string
+  /** Only those the game shows. */
   slots: number
+  otherProfiles: number
   newest: number
+  /** The folder in use has no saves that an import would replace. */
+  importable: boolean
+  /** False for a folder used before on a network or removable drive. */
+  checked: boolean
 }

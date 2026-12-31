@@ -100,9 +100,9 @@ async function commitRunner(key: string, value: string): Promise<void> {
     if (saved && path && field) field.title = value || field.getAttribute('placeholder') || ''
     if (saved && key === 'runner' && (state.tab === 'Play' || state.tab === 'System')) {
       const focused = document.activeElement === dropdownTarget(field)
-      views.renderPane()
+      views.renderPane('Play', 'System')
       if (focused && document.activeElement === document.body) dropdownTarget(document.getElementById('runner-runner'))?.focus({ preventScroll: true })
-    } else if (state.tab === 'Settings' && pin) {
+    } else if (pin) {
       if (state.search || state.changedOnly) views.refreshSettingsViewPreservingFocus()
       else syncSettingsCounts()
     }
@@ -147,7 +147,7 @@ export async function runRunnerAction(action: string): Promise<void> {
     if (!await confirmAction(t('Microsoft shader compiler'), `<p>${tx('Review the Microsoft Windows SDK license before continuing.')}</p>
       <button type="button" class="link-btn" data-link="sdk-license">${tx('Read the Windows SDK license')}</button>
       <p role="alert"></p>
-      <p>${tx('Download the compiler from Microsoft, verify both checksums and install it beside the VODKA REVIVED core?')}</p>`, t('Download and install'))) return
+      <p>${tx('Download the compiler from Microsoft, verify both checksums and install it beside the VODKA core?')}</p>`, t('Download and install'))) return
   } else if (action !== 'check' || !facts.actions.includes('checkSetup')) return
   if (runnerBlocked()) return
   state.setupBusy = compiler ? 'runner-compiler' : 'runner-check'

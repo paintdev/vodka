@@ -63,12 +63,11 @@ float4 correct_scene(Corner c) : SV_Target {
 }
 float4 texel(Corner c) : SV_Target {
     float4 col = plane.Sample(stretch, c.uv);
-    // flags & 2: SDR UI plane over HDR10 PQ back buffer (un-premultiply before sRGB->PQ, then re-premultiply).
-    // flags & 4: SRV is an _SRGB format so hardware sampling already decoded sRGB->linear (#5076).
+    // flags & 2: SDR UI plane over HDR10 PQ back buffer (un-premultiply before sRGB->PQ, then re-premultiply)
     if ((flags & 2u) != 0u) {
         float alpha = saturate(col.a);
         float3 straight = col.rgb / max(alpha, 1e-4);
-        float3 lin709 = (flags & 4u) != 0u ? saturate(straight) : pow(saturate(straight), 2.2);
+        float3 lin709 = pow(saturate(straight), 2.2);
         float3 lin2020 = float3(
             0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
             0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
@@ -301,40 +300,6 @@ pub(crate) fn record(
     true
 }
 
-fn is_srgb_view(viewed: DXGI_FORMAT) -> bool {
-    matches!(
-        viewed,
-        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
-    )
-}
-
-/// Shader flags for `texel` / `correct_scene` (#5076):
-/// - bit 0 (`1`): HDR10 PQ scene input (`correct_scene`).
-/// - bit 1 (`2`): convert SDR UI overlay to HDR10 PQ (`texel`); bypassed when
-///   `viewed == DXGI_FORMAT_R10G10B10A2_UNORM` since the plane is already PQ.
-/// - bit 2 (`4`): SRV is `_SRGB` (hardware sample already linearized).
-fn pass_flags(layer: &Layer, viewed: DXGI_FORMAT, hdr: bool) -> u32 {
-    match layer {
-        Layer::Overlay => {
-            if !hdr || viewed == DXGI_FORMAT_R10G10B10A2_UNORM {
-                0
-            } else if is_srgb_view(viewed) {
-                2 | 4
-            } else {
-                2
-            }
-        }
-        Layer::Scene => u32::from(hdr),
-        Layer::Corrected(_) => {
-            let mut flags = u32::from(hdr);
-            if is_srgb_view(viewed) {
-                flags |= 4;
-            }
-            flags
-        }
-    }
-}
-
 fn draw(
     pass: &Pass,
     device: &ID3D12Device,
@@ -367,8 +332,21 @@ fn draw(
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
-        let flags = pass_flags(&layer, viewed, hdr);
+        let blend = matches!(layer, Layer::Overlay);
+        let mut flags: u32 = if hdr && blend {
+            2
+        } else if hdr {
+            1
+        } else {
+            0
+        };
         let reduction = if let Layer::Corrected(strength) = layer {
+            if matches!(
+                viewed,
+                DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            ) {
+                flags |= 4;
+            }
             strength
         } else {
             0.0

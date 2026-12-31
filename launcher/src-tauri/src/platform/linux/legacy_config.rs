@@ -72,7 +72,8 @@ fn parse_legacy_settings(bytes: &[u8], mut config: Config) -> Result<Config> {
             } else {
                 key
             };
-            if v == "inherit" {
+            // Off was the old launcher's own default, not a choice to lock.
+            if v == "inherit" || (key == "frame_generation" && v == "off") {
                 config.linux.pins.remove(id);
             } else {
                 config.linux.pins.insert(id.into(), v);
@@ -157,6 +158,7 @@ pub(crate) fn accept(base: &Path, import: bool) -> Result<Config> {
     } else {
         initial(base)
     };
+    c.migrate_overlay();
     c.migrate_profiles();
     c.save(base)?;
     Ok(c)
